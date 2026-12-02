@@ -1229,7 +1229,8 @@ async def send_dashboard_reply(request: Request):
         latency_ms = 0.0
         engine_used = None
         sender_name = tenant.get("business_name") or "Growhaz Support"
-        db.set_bot_enabled_for_contact(phone, False, tenant_id=tid)
+        if bool(data.get("pause_bot", False)):
+            db.set_bot_enabled_for_contact(phone, False, tenant_id=tid)
 
     status = "sent"
     meta_payload = {}
@@ -1346,8 +1347,6 @@ async def send_dashboard_media(
         media_filename=filename,
         tenant_id=tid,
     )
-
-    db.set_bot_enabled_for_contact(phone, False, tenant_id=tid)
 
     return JSONResponse({
         "success": True,
