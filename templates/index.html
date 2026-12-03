@@ -1689,10 +1689,38 @@
                     </div>
                 </div>
 
+                <div class="p-3.5 sm:p-4 bg-gradient-to-br from-amber-50/90 to-orange-50/70 rounded-2xl border border-amber-200 space-y-2.5">
+                    <div class="flex flex-wrap items-center justify-between gap-1.5">
+                        <label class="block text-amber-950 font-bold"><i class="fas fa-sparkles text-amber-600 mr-1"></i>Sarvam AI API Key (Default Website &amp; Multilingual Services)</label>
+                        <span class="text-[10px] bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded-full">Default When Saved</span>
+                    </div>
+                    <input type="password" id="set-sarvam-key" placeholder="Enter your Sarvam AI Subscription Key" class="w-full bg-white text-slate-900 px-3.5 py-2.5 rounded-xl border border-amber-200 focus:outline-none focus:border-amber-500 font-mono"/>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                            <label class="block text-slate-600 font-semibold mb-1">Sarvam Model</label>
+                            <select id="set-sarvam-model" class="w-full bg-white text-slate-900 px-3 py-2 rounded-xl border border-amber-200 focus:outline-none focus:border-amber-500 font-mono text-xs">
+                                <option value="sarvam-105b">sarvam-105b (Recommended Flagship)</option>
+                                <option value="sarvam-105b-conversations">sarvam-105b-conversations (Conversational)</option>
+                                <option value="sarvam-m">sarvam-m (Legacy)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-slate-600 font-semibold mb-1">Default AI Engine Priority</label>
+                            <select id="set-default-ai-provider" class="w-full bg-white text-slate-900 px-3 py-2 rounded-xl border border-amber-200 focus:outline-none focus:border-amber-500 text-xs font-semibold">
+                                <option value="auto">Sarvam First (Auto Backup: DeepSeek / Groq)</option>
+                                <option value="sarvam">Always Sarvam AI First</option>
+                                <option value="deepseek">DeepSeek First</option>
+                                <option value="groq">Groq First</option>
+                            </select>
+                        </div>
+                    </div>
+                    <p class="text-[11px] text-slate-500">Key from <a href="https://dashboard.sarvam.ai/" target="_blank" class="text-amber-700 font-bold hover:underline">dashboard.sarvam.ai</a> — automatically powers website &amp; WhatsApp AI replies by default when saved.</p>
+                </div>
+
                 <div class="p-3.5 sm:p-4 bg-blue-50/70 rounded-2xl border border-blue-200 space-y-2.5">
                     <div class="flex flex-wrap items-center justify-between gap-1.5">
-                        <label class="block text-blue-950 font-bold">DeepSeek API Key (Primary AI)</label>
-                        <span class="text-[10px] bg-blue-100 text-blue-800 font-bold px-2 py-0.5 rounded-full">Primary</span>
+                        <label class="block text-blue-950 font-bold">DeepSeek API Key (Backup / Alternative AI)</label>
+                        <span class="text-[10px] bg-blue-100 text-blue-800 font-bold px-2 py-0.5 rounded-full">Fallback / Alt</span>
                     </div>
                     <input type="password" id="set-deepseek-key" placeholder="Enter your DeepSeek API Key (sk-...)" class="w-full bg-white text-slate-900 px-3.5 py-2.5 rounded-xl border border-blue-200 focus:outline-none focus:border-blue-500 font-mono"/>
                     <p class="text-[11px] text-slate-500">Key from <a href="https://platform.deepseek.com/api_keys" target="_blank" class="text-blue-600 font-bold hover:underline">platform.deepseek.com/api_keys</a></p>

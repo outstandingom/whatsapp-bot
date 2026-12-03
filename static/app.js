@@ -877,6 +877,7 @@ function deleteChatFromMenu() {
                     const bookingsEl = document.getElementById('stat-bookings');
                     const navBookingsEl = document.getElementById('nav-bookings-count');
                     const engineEl = document.getElementById('stat-engine-badge');
+                    const keyStatusEl = document.getElementById('stat-key-status');
 
                     if (totalEl) totalEl.innerText = totalMsg;
                     if (inEl) inEl.innerText = inMsg;
@@ -884,7 +885,25 @@ function deleteChatFromMenu() {
                     if (contactsEl) contactsEl.innerText = stats.total_contacts || 0;
                     if (bookingsEl) bookingsEl.innerText = stats.total_bookings || 0;
                     if (navBookingsEl) navBookingsEl.innerText = stats.total_bookings || 0;
-                    if (engineEl) engineEl.innerText = stats.deepseek_configured ? stats.deepseek_model : (stats.groq_configured ? stats.groq_model : 'Growhaz AI');
+                    if (engineEl) {
+                        engineEl.innerText = stats.active_ai_engine
+                            || (stats.sarvam_configured ? `Sarvam AI (${stats.sarvam_model || 'sarvam-105b'})`
+                            : (stats.deepseek_configured ? stats.deepseek_model
+                            : (stats.groq_configured ? stats.groq_model : 'Growhaz AI')));
+                    }
+                    if (keyStatusEl) {
+                        const readyEngines = [];
+                        if (stats.sarvam_configured) readyEngines.push('Sarvam AI');
+                        if (stats.deepseek_configured) readyEngines.push('DeepSeek');
+                        if (stats.groq_configured) readyEngines.push('Groq');
+                        if (readyEngines.length > 0) {
+                            keyStatusEl.className = 'text-xs text-emerald-600 font-bold mt-1 flex items-center';
+                            keyStatusEl.innerHTML = `<i class="fas fa-circle-check mr-1"></i><span>AI Services Active (${escapeHtml(readyEngines.join(' • '))})</span>`;
+                        } else {
+                            keyStatusEl.className = 'text-xs text-amber-600 font-bold mt-1 flex items-center';
+                            keyStatusEl.innerHTML = `<i class="fas fa-key mr-1"></i><span>Add Sarvam / AI Key in Settings (Smart Fallback On)</span>`;
+                        }
+                    }
 
                     // Update traffic balance ratio bar
                     if (totalMsg > 0) {
@@ -1229,6 +1248,35 @@ function deleteChatFromMenu() {
             return '<i class="fas fa-check text-slate-400 text-[10px]" title="Sent to WhatsApp"></i>';
         }
 
+        function _mediaDownloadUrl(url) {
+            const raw = String(url || '').trim();
+            if (!raw) return '';
+            if (raw.startsWith('/api/media/') || raw.startsWith('/uploads/')) {
+                return raw.includes('?') ? `${raw}&download=1` : `${raw}?download=1`;
+            }
+            return raw;
+        }
+
+        function _extractMessageMediaFallback(m) {
+            let url = m && m.media_url ? String(m.media_url).trim() : '';
+            let fname = (m && m.media_filename) ? String(m.media_filename).trim() : '';
+            if (!url && m && m.raw_payload) {
+                try {
+                    const rp = typeof m.raw_payload === 'string' ? JSON.parse(m.raw_payload) : m.raw_payload;
+                    if (rp && typeof rp === 'object') {
+                        const mObj = rp[m.media_type] || rp.document || rp.image || rp.video || rp.sticker || {};
+                        if (mObj && mObj.id) {
+                            url = `/api/media/${encodeURIComponent(String(mObj.id).trim())}`;
+                        }
+                        if (!fname && mObj && mObj.filename) {
+                            fname = String(mObj.filename).trim();
+                        }
+                    }
+                } catch (e) {}
+            }
+            return { url, fname };
+        }
+
         function openFilePreviewModal(url, filename = 'Attachment', mediaType = 'image') {
             const modal = document.getElementById('file-preview-modal');
             const body = document.getElementById('preview-modal-body');
@@ -1243,16 +1291,31 @@ function deleteChatFromMenu() {
             if (nameEl) nameEl.textContent = cleanName;
             if (openEl) openEl.href = url;
             if (dlEl) {
-                dlEl.href = url;
+                dlEl.href = _mediaDownloadUrl(url);
                 dlEl.setAttribute('download', cleanName);
             }
 
             if (mediaType === 'image' || mediaType === 'sticker') {
-                body.innerHTML = `<img src="${escapeHtml(url)}" alt="${escapeHtml(cleanName)}" class="max-w-full max-h-[70dvh] rounded-xl object-contain shadow-sm" />`;
+                body.innerHTML = `<img src="${escapeHtml(url)}" alt="${escapeHtml(cleanName)}" class="max-w-full max-h-[70dvh] rounded-xl object-contain shadow-sm" onerror="this.outerHTML='<div class=\\'p-6 text-center text-xs text-slate-600\\'>Could not load image preview inline. Click <b>Open</b> or <b>Download</b> above.</div>'" />`;
             } else if (mediaType === 'video') {
                 body.innerHTML = `<video src="${escapeHtml(url)}" controls autoplay class="max-w-full max-h-[70dvh] rounded-xl bg-black"></video>`;
             } else if (lowerName.endsWith('.pdf') || lowerUrl.includes('.pdf')) {
-                body.innerHTML = `<iframe src="${escapeHtml(url)}" class="w-full h-[68dvh] rounded-xl border-0 bg-white"></iframe>`;
+                body.innerHTML = `
+                    <div class="w-full space-y-2">
+                        <iframe src="${escapeHtml(url)}" class="w-full h-[66dvh] rounded-xl border-0 bg-white"></iframe>
+                        <p class="text-[11px] text-center text-slate-500">If the PDF viewer is blank on mobile, tap <strong>Open</strong> or <strong>Download</strong> above.</p>
+                    </div>`;
+            } else if (/\.(txt|csv|json|md|log)$/i.test(lowerName) || /\.(txt|csv|json|md|log)(\?|$)/i.test(lowerUrl)) {
+                body.innerHTML = `<div class="p-6 text-xs text-slate-500"><i class="fas fa-spinner fa-spin mr-1"></i> Loading document preview...</div>`;
+                fetch(url)
+                    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+                    .then(txt => {
+                        const snippet = txt.length > 25000 ? txt.slice(0, 25000) + '\n\n... [truncated — download for full file]' : txt;
+                        body.innerHTML = `<pre class="w-full max-h-[66dvh] overflow-auto p-4 bg-white rounded-xl border border-slate-200 text-[11px] font-mono text-slate-800 whitespace-pre-wrap break-words">${escapeHtml(snippet)}</pre>`;
+                    })
+                    .catch(() => {
+                        body.innerHTML = `<div class="p-8 text-center text-xs text-slate-500">Could not preview text inline. Use <strong>Open</strong> or <strong>Download</strong> above.</div>`;
+                    });
             } else {
                 body.innerHTML = `
                     <div class="p-8 text-center space-y-3">
@@ -1260,7 +1323,7 @@ function deleteChatFromMenu() {
                             <i class="fas fa-file-lines"></i>
                         </div>
                         <p class="text-sm font-bold text-slate-800 break-all">${escapeHtml(cleanName)}</p>
-                        <p class="text-xs text-slate-500">Preview is not available inline for this file format. Open or download it using the buttons above.</p>
+                        <p class="text-xs text-slate-500">Inline browser preview is unsupported for this Office/binary format. Click <strong>Open</strong> or <strong>Download</strong> above to view it.</p>
                     </div>
                 `;
             }
@@ -1314,9 +1377,11 @@ function deleteChatFromMenu() {
                 ` : '';
 
                 let mediaBlock = '';
-                const safeUrl = m.media_url ? String(m.media_url) : '';
+                const resolvedMedia = _extractMessageMediaFallback(m);
+                const safeUrl = resolvedMedia.url;
+                const dlUrl = _mediaDownloadUrl(safeUrl);
                 const encUrl = encodeURIComponent(safeUrl);
-                const rawFname = m.media_filename || (m.media_type === 'document' ? 'Document.pdf' : 'Attachment');
+                const rawFname = resolvedMedia.fname || (m.media_type === 'document' ? 'Document.pdf' : 'Attachment');
                 const encFname = encodeURIComponent(rawFname);
                 const docName = escapeHtml(rawFname);
 
@@ -1347,7 +1412,7 @@ function deleteChatFromMenu() {
                             </div>
                         </div>
                     `;
-                } else if (m.media_type === 'document' && safeUrl) {
+                } else if (m.media_type === 'document') {
                     const lowDoc = rawFname.toLowerCase();
                     let iconCls = 'fa-file-pdf text-red-600 bg-red-50 border-red-100';
                     if (lowDoc.endsWith('.xlsx') || lowDoc.endsWith('.xls') || lowDoc.endsWith('.csv')) {
@@ -1357,7 +1422,7 @@ function deleteChatFromMenu() {
                     } else if (!lowDoc.endsWith('.pdf')) {
                         iconCls = 'fa-file-lines text-slate-600 bg-slate-100 border-slate-200';
                     }
-                    mediaBlock = `
+                    mediaBlock = safeUrl ? `
                         <div class="mb-1.5 p-2.5 bg-white/95 rounded-xl border border-slate-200/80 flex items-center justify-between space-x-2.5 max-w-full sm:max-w-[300px] shadow-xs">
                             <button type="button" onclick="openFilePreviewModal(decodeURIComponent('${encUrl}'), decodeURIComponent('${encFname}'), 'document')" class="flex items-center space-x-2.5 min-w-0 flex-1 text-left hover:opacity-80 transition">
                                 <div class="w-9 h-9 rounded-lg ${iconCls} flex items-center justify-center font-bold text-sm flex-shrink-0 border">
@@ -1368,16 +1433,26 @@ function deleteChatFromMenu() {
                                     <span class="text-[10px] text-emerald-700 font-semibold">Tap to preview</span>
                                 </div>
                             </button>
-                            <a href="${escapeHtml(safeUrl)}" target="_blank" download="${docName}" class="p-1.5 text-slate-500 hover:text-emerald-600 hover:bg-slate-100 rounded-lg transition flex-shrink-0" title="Download Document">
+                            <a href="${escapeHtml(dlUrl)}" target="_blank" download="${docName}" class="p-1.5 text-slate-500 hover:text-emerald-600 hover:bg-slate-100 rounded-lg transition flex-shrink-0" title="Download Document">
                                 <i class="fas fa-download text-xs"></i>
                             </a>
+                        </div>
+                    ` : `
+                        <div class="mb-1.5 p-2.5 bg-white/95 rounded-xl border border-amber-200 flex items-center space-x-2.5 max-w-full sm:max-w-[300px]">
+                            <div class="w-9 h-9 rounded-lg ${iconCls} flex items-center justify-center font-bold text-sm flex-shrink-0 border">
+                                <i class="fas ${iconCls.split(' ')[0]}"></i>
+                            </div>
+                            <div class="min-w-0">
+                                <p class="text-xs font-bold text-slate-800 truncate">${docName}</p>
+                                <span class="text-[10px] text-amber-700 font-semibold">Document logged (no Meta media ID)</span>
+                            </div>
                         </div>
                     `;
                 } else if (m.media_type === 'audio') {
                     mediaBlock = `
                         <div class="mb-1 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-600">
                             <i class="fas fa-microphone-slash text-slate-400"></i>
-                            <span>Voice note (voice processing disabled)</span>
+                            <span>Voice note (audio transcription disabled)</span>
                         </div>
                     `;
                 }
@@ -1464,12 +1539,12 @@ function deleteChatFromMenu() {
         async function handleRoleChange(role) {
             if (!currentPhone) return;
             if (role === 'agent') {
-                // When agent mode is selected, pause AI bot immediately so customer responses aren't auto-answered by bot!
-                updateBotStatusPill(false);
-                await toggleContactBot(false, false);
-                document.getElementById('send-meta-cloud').checked = true;
+                // Keep AI auto-reply state untouched when composing a manual WhatsApp reply;
+                // only pre-check WhatsApp delivery. Admins can explicitly pause/resume AI via the AI toggle pill.
+                const metaChk = document.getElementById('send-meta-cloud');
+                if (metaChk) metaChk.checked = true;
             } else if (role === 'customer') {
-                // Test customer mode: re-enable AI bot
+                // Test customer simulator mode: ensure AI bot is active so simulator gets AI replies
                 updateBotStatusPill(true);
                 await toggleContactBot(true, false);
             }
@@ -1540,10 +1615,6 @@ function deleteChatFromMenu() {
             const role = document.querySelector('input[name="reply_role"]:checked').value;
             const sendViaMeta = document.getElementById('send-meta-cloud').checked;
             const btn = document.getElementById('send-reply-btn');
-
-            if (role === 'agent') {
-                updateBotStatusPill(false);
-            }
 
             input.disabled = true;
             btn.disabled = true;
@@ -2859,6 +2930,15 @@ function deleteChatFromMenu() {
                 if (cpEl) cpEl.value = s.custom_system_prompt || '';
                 if (whEl) whEl.value = s.webhook_url || `${window.location.origin}/api/webhook`;
 
+                if (s.sarvam_api_key_set && document.getElementById('set-sarvam-key')) {
+                    document.getElementById('set-sarvam-key').placeholder = `Configured: ${s.sarvam_api_key_masked}`;
+                }
+                if (document.getElementById('set-sarvam-model')) {
+                    document.getElementById('set-sarvam-model').value = s.sarvam_model || 'sarvam-105b';
+                }
+                if (document.getElementById('set-default-ai-provider')) {
+                    document.getElementById('set-default-ai-provider').value = s.default_ai_provider || 'auto';
+                }
                 if (s.deepseek_api_key_set && document.getElementById('set-deepseek-key')) {
                     document.getElementById('set-deepseek-key').placeholder = `Configured: ${s.deepseek_api_key_masked}`;
                 }
@@ -2902,6 +2982,13 @@ function deleteChatFromMenu() {
             e.preventDefault();
             const businessName = (document.getElementById('set-business-name')?.value || '').trim();
             const customPrompt = (document.getElementById('set-custom-prompt')?.value || '').trim();
+            const sarvamKeyEl = document.getElementById('set-sarvam-key');
+            const sarvamModelEl = document.getElementById('set-sarvam-model');
+            const defaultProviderEl = document.getElementById('set-default-ai-provider');
+            const sarvamKey = sarvamKeyEl ? sarvamKeyEl.value.trim() : '';
+            const sarvamModel = sarvamModelEl ? sarvamModelEl.value : 'sarvam-105b';
+            const defaultProvider = defaultProviderEl ? defaultProviderEl.value : 'auto';
+
             const deepseekKeyEl = document.getElementById('set-deepseek-key');
             const deepseekModelEl = document.getElementById('set-deepseek-model');
             const deepseekKey = deepseekKeyEl ? deepseekKeyEl.value.trim() : '';
@@ -2925,6 +3012,9 @@ function deleteChatFromMenu() {
             const bodyPayload = {
                 business_name: businessName,
                 custom_system_prompt: customPrompt,
+                sarvam_api_key: sarvamKey,
+                sarvam_model: sarvamModel,
+                default_ai_provider: defaultProvider,
                 deepseek_api_key: deepseekKey,
                 deepseek_model: deepseekModel,
                 groq_api_key: groqKey,

@@ -25,6 +25,9 @@ CREATE TABLE IF NOT EXISTS public.wa_tenants (
     deepseek_model TEXT NOT NULL DEFAULT 'deepseek-chat',
     groq_api_key TEXT NOT NULL DEFAULT '',
     groq_model TEXT NOT NULL DEFAULT 'llama-3.3-70b-versatile',
+    sarvam_api_key TEXT NOT NULL DEFAULT '',
+    sarvam_model TEXT NOT NULL DEFAULT 'sarvam-105b',
+    default_ai_provider TEXT NOT NULL DEFAULT 'auto',
     openrouter_api_key TEXT NOT NULL DEFAULT '',
     openrouter_guard_model TEXT NOT NULL DEFAULT 'meta-llama/llama-guard-4-12b',
     updated_at TEXT NOT NULL DEFAULT ''

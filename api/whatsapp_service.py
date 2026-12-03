@@ -648,6 +648,8 @@ _MIME_EXT_MAP = {
     "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
     "text/csv": ".csv",
     "text/plain": ".txt",
+    "text/markdown": ".md",
+    "application/json": ".json",
     "application/zip": ".zip",
     "audio/ogg": ".ogg",
     "audio/opus": ".ogg",
@@ -659,6 +661,27 @@ _MIME_EXT_MAP = {
     "audio/wav": ".wav",
     "audio/x-wav": ".wav",
     "audio/webm": ".webm",
+}
+
+_EXT_MIME_FALLBACK = {
+    ".pdf": "application/pdf",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".csv": "text/csv",
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".json": "application/json",
+    ".zip": "application/zip",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".mp4": "video/mp4",
+    ".ogg": "audio/ogg",
+    ".mp3": "audio/mpeg",
 }
 
 
@@ -696,8 +719,13 @@ def download_meta_media(media_id: str, default_ext: str = ".bin", token: str = N
                     guessed = mimetypes.guess_extension(mime_base) or ""
                     ext = guessed if re.match(r"^\.[a-z0-9]{1,8}$", guessed) else default_ext
 
+                # Upgrade generic application/octet-stream using resolved extension so inline preview works
+                if mime_base in ("", "application/octet-stream", "binary/octet-stream") and ext:
+                    mime_type = _EXT_MIME_FALLBACK.get(ext.lower()) or mimetypes.guess_type(f"file{ext}")[0] or mime_type
+
                 fname = f"wa_{media_id}{ext}"
                 local_path = os.path.join(UPLOAD_DIR, fname)
+                os.makedirs(UPLOAD_DIR, exist_ok=True)
                 with open(local_path, "wb") as f:
                     f.write(res2.content)
                 return f"/uploads/{fname}", fname, mime_type

@@ -824,6 +824,61 @@ def run_smart_customer_support_fallback(
     )
 
 
+_SARVAM_V1_URL = "https://api.sarvam.ai/v1/chat/completions"
+
+
+def _call_sarvam_chat(
+    sarvam_api_key: str,
+    sarvam_model: str,
+    messages: list,
+    max_tokens: int = 512,
+    temperature: float = 0.5,
+    timeout: float = 15.0,
+) -> tuple[str, str]:
+    """Call Sarvam AI Chat Completions API (https://api.sarvam.ai/v1/chat/completions)."""
+    key = (sarvam_api_key or "").strip()
+    if not key or key.startswith("sk_your") or key.startswith("sarvam_your"):
+        raise ValueError("Sarvam API key not configured")
+    model_name = (sarvam_model or "sarvam-105b").strip() or "sarvam-105b"
+    payload = {
+        "model": model_name,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    headers = {
+        "api-subscription-key": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    client, should_close = _get_llm_client(timeout)
+    if should_close:
+        with client:
+            res = client.post(_SARVAM_V1_URL, headers=headers, json=payload, timeout=timeout)
+    else:
+        res = client.post(_SARVAM_V1_URL, headers=headers, json=payload, timeout=timeout)
+    if res.status_code != 200:
+        raise RuntimeError(f"Sarvam API error {res.status_code}: {res.text[:220]}")
+    data = res.json()
+    choices = data.get("choices") or []
+    content = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+    if not content:
+        raise ValueError("Sarvam returned empty response")
+    return content, f"Sarvam AI ({model_name})"
+
+
+def _provider_priority_order(default_ai_provider: str = "auto") -> list[str]:
+    """Order AI providers uniformly; Sarvam leads by default whenever configured."""
+    pref = str(default_ai_provider or "auto").strip().lower()
+    orders = {
+        "auto": ["sarvam", "deepseek", "groq"],
+        "sarvam": ["sarvam", "deepseek", "groq"],
+        "deepseek": ["deepseek", "sarvam", "groq"],
+        "groq": ["groq", "sarvam", "deepseek"],
+    }
+    return orders.get(pref, orders["auto"])
+
+
 def generate_ai_reply(
     user_prompt: str,
     deepseek_api_key: str = "",
@@ -838,13 +893,16 @@ def generate_ai_reply(
     channel: str = "whatsapp",
     sender_name: str = "",
     is_voice: bool = False,
+    sarvam_api_key: str = "",
+    sarvam_model: str = "sarvam-105b",
+    default_ai_provider: str = "auto",
 ) -> tuple[str, float, str]:
     """
     Generate consultative Customer Support response with:
       0. OpenRouter + Regex Fail-Safe Prompt-Injection & Sensitive-Data Shield
       0.5 Centralised Agent Guardrails (Structured Intent, Confirmations, Allowlisted Tools, Audit)
       1. Tenant-isolated DB Profile + Supabase Live DNA Knowledge Graph + DNA Modal Memory
-      2. DeepSeek AI -> Groq AI -> Smart Consultative Fallback
+      2. Sarvam AI (Default when configured) -> DeepSeek AI -> Groq AI -> Smart Consultative Fallback
       3. Outbound Secret & Prompt Redaction Shield
     """
     start = time.time()
@@ -1189,68 +1247,91 @@ def generate_ai_reply(
         latency_val = round((time.time() - start) * 1000, 2)
         return safe_reply or "How can I assist your business today?", latency_val, engine_label
 
-    # 3. Try DeepSeek AI First (no 7k token/TPM cap)
-    if deepseek_api_key and deepseek_api_key.strip() and not deepseek_api_key.startswith("sk_your"):
-        try:
-            model_to_use = deepseek_model.strip() if deepseek_model and deepseek_model.strip() else "deepseek-chat"
-            headers = {
-                "Authorization": f"Bearer {deepseek_api_key.strip()}",
-                "Content-Type": "application/json"
-            }
+    # 3. Try Configured AI Providers in priority order (Sarvam default -> DeepSeek -> Groq)
+    def _try_sarvam():
+        if not (sarvam_api_key and sarvam_api_key.strip() and not sarvam_api_key.startswith(("sk_your", "sarvam_your"))):
+            return None
+        raw_ans, engine_label = _call_sarvam_chat(
+            sarvam_api_key,
+            sarvam_model,
+            llm_messages,
+            max_tokens=512,
+            temperature=0.5,
+            timeout=15.0,
+        )
+        return _finalize_llm_reply(raw_ans, engine_label)
+
+    def _try_deepseek():
+        if not (deepseek_api_key and deepseek_api_key.strip() and not deepseek_api_key.startswith("sk_your")):
+            return None
+        model_to_use = deepseek_model.strip() if deepseek_model and deepseek_model.strip() else "deepseek-chat"
+        headers = {
+            "Authorization": f"Bearer {deepseek_api_key.strip()}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model_to_use,
+            "messages": llm_messages,
+            "temperature": 0.5,
+            "max_tokens": 512,
+        }
+        client, should_close = _get_llm_client(10.0)
+        if should_close:
+            with client:
+                res = client.post("https://api.deepseek.com/chat/completions", headers=headers, json=payload, timeout=10.0)
+        else:
+            res = client.post("https://api.deepseek.com/chat/completions", headers=headers, json=payload, timeout=10.0)
+        if res.status_code == 200:
+            data = res.json()
+            raw_ans = data["choices"][0]["message"]["content"] or ""
+            return _finalize_llm_reply(raw_ans, f"DeepSeek ({model_to_use})")
+        raise RuntimeError(f"DeepSeek API error {res.status_code}: {res.text[:220]}")
+
+    def _try_groq():
+        if not (groq_api_key and groq_api_key.strip() and not groq_api_key.startswith("gsk_your")):
+            return None
+        primary_gmodel = groq_model.strip() if groq_model and groq_model.strip() else "openai/gpt-oss-120b"
+        candidate_models = [primary_gmodel]
+        for fallback_m in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+            if fallback_m not in candidate_models:
+                candidate_models.append(fallback_m)
+        headers = {
+            "Authorization": f"Bearer {groq_api_key.strip()}",
+            "Content-Type": "application/json",
+        }
+        for model_to_use in candidate_models:
             payload = {
                 "model": model_to_use,
                 "messages": llm_messages,
                 "temperature": 0.5,
-                "max_tokens": 512
+                "max_tokens": 512,
             }
-            client, should_close = _get_llm_client(10.0)
+            client, should_close = _get_llm_client(8.0)
             if should_close:
                 with client:
-                    res = client.post("https://api.deepseek.com/chat/completions", headers=headers, json=payload, timeout=10.0)
+                    res = client.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=8.0)
             else:
-                res = client.post("https://api.deepseek.com/chat/completions", headers=headers, json=payload, timeout=10.0)
+                res = client.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=8.0)
             if res.status_code == 200:
                 data = res.json()
                 raw_ans = data["choices"][0]["message"]["content"] or ""
-                return _finalize_llm_reply(raw_ans, f"DeepSeek ({model_to_use})")
-            logger.warning(f"DeepSeek API error {res.status_code}: {res.text}. Falling back to Groq...")
-        except Exception as e:
-            logger.warning(f"DeepSeek call failed ({e}). Falling back to Groq...")
+                return _finalize_llm_reply(raw_ans, f"Groq ({model_to_use})")
+            logger.warning(f"Groq API error {res.status_code} ({model_to_use}): {res.text[:160]}")
+            if res.status_code != 404:
+                break
+        return None
 
-    # 4. Try Groq AI Fallback (with automatic 404 model fallback to available models)
-    if groq_api_key and groq_api_key.strip() and not groq_api_key.startswith("gsk_your"):
+    provider_runners = {"sarvam": _try_sarvam, "deepseek": _try_deepseek, "groq": _try_groq}
+    for pname in _provider_priority_order(default_ai_provider):
+        runner = provider_runners.get(pname)
+        if not runner:
+            continue
         try:
-            primary_gmodel = groq_model.strip() if groq_model and groq_model.strip() else "openai/gpt-oss-120b"
-            candidate_models = [primary_gmodel]
-            for fallback_m in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
-                if fallback_m not in candidate_models:
-                    candidate_models.append(fallback_m)
-            headers = {
-                "Authorization": f"Bearer {groq_api_key.strip()}",
-                "Content-Type": "application/json"
-            }
-            for model_to_use in candidate_models:
-                payload = {
-                    "model": model_to_use,
-                    "messages": llm_messages,
-                    "temperature": 0.5,
-                    "max_tokens": 512
-                }
-                client, should_close = _get_llm_client(8.0)
-                if should_close:
-                    with client:
-                        res = client.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=8.0)
-                else:
-                    res = client.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=8.0)
-                if res.status_code == 200:
-                    data = res.json()
-                    raw_ans = data["choices"][0]["message"]["content"] or ""
-                    return _finalize_llm_reply(raw_ans, f"Groq ({model_to_use})")
-                logger.warning(f"Groq API error {res.status_code} ({model_to_use}): {res.text[:160]}")
-                if res.status_code != 404:
-                    break
+            res_tuple = runner()
+            if res_tuple:
+                return res_tuple
         except Exception as e:
-            logger.warning(f"Groq API call failed ({e}). Falling back to smart agent...")
+            logger.warning(f"{pname.title()} call failed ({e}). Trying next provider...")
 
     # 5. Consultative DB-Backed Fallback
     from api import security_guard
@@ -1280,6 +1361,9 @@ def generate_personalized_campaign_pitch(
     website_url: str = "",
     existing_ecosystem: str = "",
     dna_insight: str = "",
+    sarvam_api_key: str = "",
+    sarvam_model: str = "sarvam-105b",
+    default_ai_provider: str = "auto",
 ) -> tuple[str, str]:
     """
     Generate an authentic, consultative WhatsApp outreach message focused on helping business owners
@@ -1337,39 +1421,61 @@ def generate_personalized_campaign_pitch(
         {"role": "user", "content": prompt}
     ]
 
-    # Try DeepSeek (6s timeout for fast parallel batching)
-    if deepseek_api_key and deepseek_api_key.strip() and not deepseek_api_key.startswith("sk_your"):
-        try:
-            m = deepseek_model.strip() if deepseek_model else "deepseek-chat"
-            with httpx.Client(timeout=6.0) as client:
-                res = client.post(
-                    "https://api.deepseek.com/chat/completions",
-                    headers={"Authorization": f"Bearer {deepseek_api_key.strip()}", "Content-Type": "application/json"},
-                    json={"model": m, "messages": llm_messages, "temperature": 0.7, "max_tokens": 450}
-                )
-                if res.status_code == 200:
-                    ans = res.json()["choices"][0]["message"]["content"].strip().strip('"')
-                    if ans:
-                        return ans, f"DeepSeek ({m})"
-        except Exception as e:
-            logger.warning(f"[Campaign AI] DeepSeek failed: {e}")
+    # Try Configured AI Providers in priority order (Sarvam default -> DeepSeek -> Groq)
+    def _campaign_sarvam():
+        if not (sarvam_api_key and sarvam_api_key.strip() and not sarvam_api_key.startswith(("sk_your", "sarvam_your"))):
+            return None
+        ans, lbl = _call_sarvam_chat(
+            sarvam_api_key,
+            sarvam_model,
+            llm_messages,
+            max_tokens=450,
+            temperature=0.7,
+            timeout=8.0,
+        )
+        ans = ans.strip().strip('"')
+        return (ans, lbl) if ans else None
 
-    # Try Groq (6s timeout for fast parallel batching)
-    if groq_api_key and groq_api_key.strip() and not groq_api_key.startswith("gsk_your"):
+    def _campaign_deepseek():
+        if not (deepseek_api_key and deepseek_api_key.strip() and not deepseek_api_key.startswith("sk_your")):
+            return None
+        m = deepseek_model.strip() if deepseek_model else "deepseek-chat"
+        with httpx.Client(timeout=6.0) as client:
+            res = client.post(
+                "https://api.deepseek.com/chat/completions",
+                headers={"Authorization": f"Bearer {deepseek_api_key.strip()}", "Content-Type": "application/json"},
+                json={"model": m, "messages": llm_messages, "temperature": 0.7, "max_tokens": 450},
+            )
+            if res.status_code == 200:
+                ans = res.json()["choices"][0]["message"]["content"].strip().strip('"')
+                if ans:
+                    return ans, f"DeepSeek ({m})"
+        return None
+
+    def _campaign_groq():
+        if not (groq_api_key and groq_api_key.strip() and not groq_api_key.startswith("gsk_your")):
+            return None
+        m = groq_model.strip() if groq_model else "llama-3.3-70b-versatile"
+        with httpx.Client(timeout=6.0) as client:
+            res = client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {groq_api_key.strip()}", "Content-Type": "application/json"},
+                json={"model": m, "messages": llm_messages, "temperature": 0.7, "max_tokens": 450},
+            )
+            if res.status_code == 200:
+                ans = res.json()["choices"][0]["message"]["content"].strip().strip('"')
+                if ans:
+                    return ans, f"Groq ({m})"
+        return None
+
+    camp_runners = {"sarvam": _campaign_sarvam, "deepseek": _campaign_deepseek, "groq": _campaign_groq}
+    for pname in _provider_priority_order(default_ai_provider):
         try:
-            m = groq_model.strip() if groq_model else "llama-3.3-70b-versatile"
-            with httpx.Client(timeout=6.0) as client:
-                res = client.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {groq_api_key.strip()}", "Content-Type": "application/json"},
-                    json={"model": m, "messages": llm_messages, "temperature": 0.7, "max_tokens": 450}
-                )
-                if res.status_code == 200:
-                    ans = res.json()["choices"][0]["message"]["content"].strip().strip('"')
-                    if ans:
-                        return ans, f"Groq ({m})"
+            out = camp_runners[pname]()
+            if out:
+                return out
         except Exception as e:
-            logger.warning(f"[Campaign AI] Groq failed: {e}")
+            logger.warning(f"[Campaign AI] {pname.title()} failed: {e}")
 
     # Consultative Fallback Engine (Zero hallucinated names/locations)
     if is_name_missing and is_cat_missing:

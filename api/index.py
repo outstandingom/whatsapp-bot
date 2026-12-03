@@ -135,6 +135,12 @@ def _resolve_tenant_credentials(tenant: dict) -> dict:
     tid = str((tenant or {}).get("tenant_id") or "default")
     is_admin = bool((tenant or {}).get("is_admin")) or tid == "default"
 
+    sarvam_key = (tenant.get("sarvam_api_key") or "").strip()
+    if not sarvam_key or sarvam_key.startswith("sk_your") or sarvam_key.startswith("sarvam_your"):
+        sarvam_key = get_env_var("SARVAM_API_KEY")
+    sarvam_model = (tenant.get("sarvam_model") or get_env_var("SARVAM_MODEL", "sarvam-105b")).strip() or "sarvam-105b"
+    default_ai_provider = (tenant.get("default_ai_provider") or get_env_var("DEFAULT_AI_PROVIDER", "auto")).strip().lower() or "auto"
+
     deepseek_key = (tenant.get("deepseek_api_key") or "").strip()
     if not deepseek_key or deepseek_key.startswith("sk_your"):
         deepseek_key = get_env_var("DEEPSEEK_API_KEY")
@@ -175,6 +181,9 @@ def _resolve_tenant_credentials(tenant: dict) -> dict:
     app_secret = own_secret or (get_env_var("META_APP_SECRET", "") if (is_admin or not has_own_meta) else "")
     return {
         "tenant_id": tid,
+        "sarvam_api_key": sarvam_key,
+        "sarvam_model": sarvam_model,
+        "default_ai_provider": default_ai_provider,
         "deepseek_api_key": deepseek_key,
         "deepseek_model": deepseek_model,
         "groq_api_key": groq_key,
@@ -314,7 +323,7 @@ def get_ai_reply(
     sender_name: str = "",
     is_voice: bool = False,
 ) -> tuple[str, float, str]:
-    """Route AI responses through Fail-Safe Security Shield -> Agent Guardrails -> DNA Graph -> DeepSeek/Groq -> Sanitizer."""
+    """Route AI responses through Fail-Safe Security Shield -> Agent Guardrails -> DNA Graph -> Sarvam/DeepSeek/Groq -> Sanitizer."""
     tcfg = tenant or {"tenant_id": "default"}
     creds = _resolve_tenant_credentials(tcfg)
     return generate_ai_reply(
@@ -331,6 +340,9 @@ def get_ai_reply(
         channel=channel,
         sender_name=sender_name,
         is_voice=is_voice,
+        sarvam_api_key=creds["sarvam_api_key"],
+        sarvam_model=creds["sarvam_model"],
+        default_ai_provider=creds["default_ai_provider"],
     )
 
 
@@ -1007,10 +1019,32 @@ async def get_dashboard_stats(request: Request):
     tid = tenant["tenant_id"]
     creds = _resolve_tenant_credentials(tenant)
     stats = db.get_stats(tenant_id=tid)
-    stats["deepseek_configured"] = bool(creds["deepseek_api_key"] and not creds["deepseek_api_key"].startswith("sk_your"))
+    sarvam_ok = bool(creds["sarvam_api_key"] and not creds["sarvam_api_key"].startswith(("sk_your", "sarvam_your")))
+    deepseek_ok = bool(creds["deepseek_api_key"] and not creds["deepseek_api_key"].startswith("sk_your"))
+    groq_ok = bool(creds["groq_api_key"] and not creds["groq_api_key"].startswith("gsk_your"))
+    pref = creds.get("default_ai_provider") or "auto"
+    active_engine = "Growhaz Smart Agent"
+    candidates = {
+        "sarvam": (sarvam_ok, f"Sarvam AI ({creds['sarvam_model']})"),
+        "deepseek": (deepseek_ok, f"DeepSeek ({creds['deepseek_model']})"),
+        "groq": (groq_ok, f"Groq ({creds['groq_model']})"),
+    }
+    order = ["sarvam", "deepseek", "groq"] if pref in ("auto", "sarvam") else ([pref] + [p for p in ("sarvam", "deepseek", "groq") if p != pref])
+    for p in order:
+        ok, label = candidates.get(p, (False, ""))
+        if ok:
+            active_engine = label
+            break
+
+    stats["sarvam_configured"] = sarvam_ok
+    stats["sarvam_model"] = creds["sarvam_model"]
+    stats["default_ai_provider"] = pref
+    stats["deepseek_configured"] = deepseek_ok
     stats["deepseek_model"] = creds["deepseek_model"]
-    stats["groq_configured"] = bool(creds["groq_api_key"] and not creds["groq_api_key"].startswith("gsk_your"))
+    stats["groq_configured"] = groq_ok
     stats["groq_model"] = creds["groq_model"]
+    stats["ai_services_ready"] = bool(sarvam_ok or deepseek_ok or groq_ok)
+    stats["active_ai_engine"] = active_engine
     stats["meta_configured"] = bool(creds["whatsapp_token"] and creds["whatsapp_phone_number_id"])
     stats["openrouter_guard_configured"] = bool(creds["openrouter_api_key"])
     stats["openrouter_guard_model"] = creds["openrouter_guard_model"]
@@ -1604,12 +1638,83 @@ async def send_dashboard_reply(request: Request):
     })
 
 
+_INLINE_MIME_EXT_MAP = {
+    ".pdf": "application/pdf",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".csv": "text/csv",
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".json": "application/json",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".3gp": "video/3gpp",
+    ".mov": "video/quicktime",
+    ".ogg": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+}
+
+
+def _infer_media_mime_and_name(fpath: str, orig_filename: str = "", explicit_mime: str = "") -> tuple[str, str]:
+    """Infer an accurate Content-Type & display filename so PDFs/docs/images preview inline."""
+    base_name = os.path.basename(orig_filename or "") or os.path.basename(fpath)
+    mime = str(explicit_mime or "").split(";")[0].strip().lower()
+    if mime in ("", "application/octet-stream", "binary/octet-stream"):
+        mime = ""
+    for candidate in (orig_filename, fpath):
+        if mime:
+            break
+        if candidate:
+            ext = os.path.splitext(str(candidate).strip())[1].lower()
+            if ext and ext != ".bin":
+                mime = _INLINE_MIME_EXT_MAP.get(ext) or (mimetypes.guess_type(f"file{ext}")[0] or "")
+    return (mime or "application/octet-stream"), base_name
+
+
+def _resolve_media_token_and_filename(media_id: str, request: Request) -> tuple[str, str]:
+    """Resolve Meta token + original filename from auth header or owning message row (<img>/<iframe> lack headers)."""
+    token = ""
+    orig_filename = ""
+    try:
+        tenant = auth_billing.resolve_tenant_from_request(request, False)
+        if tenant:
+            token = _resolve_tenant_credentials(tenant).get("whatsapp_token", "")
+    except Exception:
+        token = ""
+
+    media_info = db.find_media_message_info(media_id)
+    if media_info:
+        orig_filename = str(media_info.get("media_filename") or "").strip()
+        if not token and media_info.get("tenant_id"):
+            msg_tenant = db.get_tenant(media_info["tenant_id"])
+            if msg_tenant:
+                token = _resolve_tenant_credentials(msg_tenant).get("whatsapp_token", "")
+
+    if not token:
+        token = get_env_var("WHATSAPP_TOKEN")
+    if not token:
+        token = db.find_any_whatsapp_token()
+    return token, orig_filename
+
+
 @app.get("/api/media/{media_id}")
-async def proxy_meta_media(media_id: str, request: Request):
-    """Serve cached uploaded media by Meta media_id, or re-fetch from Meta Graph API if ephemeral storage reset."""
+async def proxy_meta_media(media_id: str, request: Request, download: bool = False):
+    """Serve cached uploaded media inline (or ?download=1), re-fetching from Meta Graph API if wiped."""
     clean_id = str(media_id or "").strip()
     if not re.match(r"^[a-zA-Z0-9_-]{3,80}$", clean_id):
         raise HTTPException(status_code=400, detail="Invalid media ID")
+
+    disp_type = "attachment" if download else "inline"
+    token, orig_filename = await asyncio.to_thread(_resolve_media_token_and_filename, clean_id, request)
 
     # 1. Serve from local cache if present
     try:
@@ -1617,46 +1722,46 @@ async def proxy_meta_media(media_id: str, request: Request):
             if fn.startswith(f"wa_{clean_id}.") or fn == f"wa_{clean_id}":
                 fpath = os.path.join(UPLOAD_DIR, fn)
                 if os.path.isfile(fpath):
-                    guessed_mime, _ = mimetypes.guess_type(fpath)
-                    return FileResponse(fpath, media_type=guessed_mime or "application/octet-stream", filename=fn)
+                    mime, disp_name = _infer_media_mime_and_name(fpath, orig_filename)
+                    return FileResponse(fpath, media_type=mime, filename=disp_name, content_disposition_type=disp_type)
     except Exception:
         pass
 
     # 2. Re-download from Meta Graph API on cache miss (e.g., Render restart)
-    token = ""
-    try:
-        tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, False)
-        if tenant:
-            token = _resolve_tenant_credentials(tenant).get("whatsapp_token", "")
-    except Exception:
-        token = ""
-    token = token or get_env_var("WHATSAPP_TOKEN")
     if not token:
         raise HTTPException(status_code=404, detail="Media file unavailable and Meta token not configured")
 
-    _, fname, mime_type = await asyncio.to_thread(download_meta_media, clean_id, ".bin", token)
+    orig_ext = os.path.splitext(orig_filename)[1].lower() if orig_filename else ""
+    default_ext = orig_ext if re.match(r"^\.[a-z0-9]{1,8}$", orig_ext) else ".bin"
+    _, fname, mime_type = await asyncio.to_thread(download_meta_media, clean_id, default_ext, token, orig_filename)
     if fname:
         fpath = os.path.join(UPLOAD_DIR, fname)
         if os.path.isfile(fpath):
-            return FileResponse(fpath, media_type=mime_type or "application/octet-stream", filename=fname)
+            mime, disp_name = _infer_media_mime_and_name(fpath, orig_filename, mime_type or "")
+            return FileResponse(fpath, media_type=mime, filename=disp_name, content_disposition_type=disp_type)
 
     raise HTTPException(status_code=404, detail="Media not found or expired on Meta servers")
 
 
 @app.get("/uploads/{filename}")
-async def serve_upload_or_recover(filename: str, request: Request):
-    """Serve uploaded or received media file, transparently re-fetching wa_{media_id} from Meta if wiped by restart."""
+async def serve_upload_or_recover(filename: str, request: Request, download: bool = False):
+    """Serve uploaded or received media file inline (or ?download=1), transparently re-fetching wa_{media_id}."""
     if not filename or ".." in filename or "/" in filename or "\\" in filename:
         raise HTTPException(status_code=400, detail="Invalid filename")
     safe_name = os.path.basename(filename)
+    disp_type = "attachment" if download else "inline"
+    m = re.match(r"^wa_([a-zA-Z0-9_-]{3,80})(?:\.[a-z0-9]{1,8})?$", safe_name)
     fpath = os.path.join(UPLOAD_DIR, safe_name)
     if os.path.isfile(fpath):
-        guessed_mime, _ = mimetypes.guess_type(fpath)
-        return FileResponse(fpath, media_type=guessed_mime or "application/octet-stream", filename=safe_name)
+        orig_name = ""
+        if m and safe_name.endswith(".bin"):
+            info = await asyncio.to_thread(db.find_media_message_info, m.group(1))
+            orig_name = str((info or {}).get("media_filename") or "").strip()
+        mime, disp_name = _infer_media_mime_and_name(fpath, orig_name)
+        return FileResponse(fpath, media_type=mime, filename=disp_name, content_disposition_type=disp_type)
 
-    m = re.match(r"^wa_([a-zA-Z0-9_-]{3,80})(?:\.[a-z0-9]{1,8})?$", safe_name)
     if m:
-        return await proxy_meta_media(m.group(1), request)
+        return await proxy_meta_media(m.group(1), request, download=download)
 
     raise HTTPException(status_code=404, detail="File not found")
 
@@ -1888,6 +1993,7 @@ async def get_settings(request: Request):
             return ""
         return (val[:4] + "..." + val[-4:]) if len(val) > 8 else "Configured"
 
+    own_sarvam = (tenant.get("sarvam_api_key") or "").strip()
     own_ds = (tenant.get("deepseek_api_key") or "").strip()
     own_groq = (tenant.get("groq_api_key") or "").strip()
     own_wa = (tenant.get("whatsapp_token") or "").strip()
@@ -1895,6 +2001,7 @@ async def get_settings(request: Request):
     own_app_sec = (tenant.get("meta_app_secret") or "").strip()
 
     if is_admin:
+        own_sarvam = own_sarvam or get_env_var("SARVAM_API_KEY")
         own_ds = own_ds or get_env_var("DEEPSEEK_API_KEY")
         own_groq = own_groq or get_env_var("GROQ_API_KEY")
         own_wa = own_wa or get_env_var("WHATSAPP_TOKEN")
@@ -1911,6 +2018,10 @@ async def get_settings(request: Request):
         "custom_system_prompt": tenant.get("custom_system_prompt") or "",
         "billing_mode": tenant.get("billing_mode") or "managed_meta",
         "webhook_url": webhook_url,
+        "sarvam_api_key_set": bool(own_sarvam and not own_sarvam.startswith(("sk_your", "sarvam_your"))),
+        "sarvam_api_key_masked": _mask(own_sarvam),
+        "sarvam_model": tenant.get("sarvam_model") or get_env_var("SARVAM_MODEL", "sarvam-105b"),
+        "default_ai_provider": (tenant.get("default_ai_provider") or get_env_var("DEFAULT_AI_PROVIDER", "auto")).strip().lower() or "auto",
         "deepseek_api_key_set": bool(own_ds and not own_ds.startswith("sk_your")),
         "deepseek_api_key_masked": _mask(own_ds),
         "deepseek_model": tenant.get("deepseek_model") or get_env_var("DEEPSEEK_MODEL", "deepseek-chat"),
@@ -1938,11 +2049,12 @@ async def save_settings(request: Request):
     data = await request.json()
 
     updates = {}
-    for key in ("business_name", "custom_system_prompt", "deepseek_model", "groq_model", "whatsapp_phone_number_id", "whatsapp_verify_token", "whatsapp_waba_id", "billing_mode"):
+    for key in ("business_name", "custom_system_prompt", "sarvam_model", "default_ai_provider", "deepseek_model", "groq_model", "whatsapp_phone_number_id", "whatsapp_verify_token", "whatsapp_waba_id", "billing_mode"):
         if key in data and data.get(key) is not None:
             updates[key] = str(data.get(key)).strip()
 
     for secret_key, env_key in [
+        ("sarvam_api_key", "SARVAM_API_KEY"),
         ("deepseek_api_key", "DEEPSEEK_API_KEY"),
         ("groq_api_key", "GROQ_API_KEY"),
         ("whatsapp_token", "WHATSAPP_TOKEN"),
@@ -1963,6 +2075,8 @@ async def save_settings(request: Request):
 
     if is_admin:
         for norm_k, env_k in [
+            ("sarvam_model", "SARVAM_MODEL"),
+            ("default_ai_provider", "DEFAULT_AI_PROVIDER"),
             ("deepseek_model", "DEEPSEEK_MODEL"),
             ("groq_model", "GROQ_MODEL"),
             ("whatsapp_phone_number_id", "WHATSAPP_PHONE_NUMBER_ID"),
@@ -2673,6 +2787,9 @@ async def ai_personalize_campaign(request: Request):
                         website_url=b_web,
                         existing_ecosystem=b_eco,
                         dna_insight=dna_insight,
+                        sarvam_api_key=creds["sarvam_api_key"],
+                        sarvam_model=creds["sarvam_model"],
+                        default_ai_provider=creds["default_ai_provider"],
                     )
                 except Exception as item_err:
                     logger.warning(f"[Campaign AI] Error generating pitch for {b_name or idx}: {item_err}")
@@ -2893,6 +3010,9 @@ async def dna_segment_campaign(request: Request):
                 website_url=c.get("website_url") or "",
                 existing_ecosystem=c.get("existing_ecosystem") or "",
                 dna_insight=dna_note,
+                sarvam_api_key=creds["sarvam_api_key"],
+                sarvam_model=creds["sarvam_model"],
+                default_ai_provider=creds["default_ai_provider"],
             )
         return {**c, "personalized_message": msg, "engine_used": eng}
 

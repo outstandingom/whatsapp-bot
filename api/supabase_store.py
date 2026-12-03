@@ -302,16 +302,29 @@ class SupabaseStore:
             "deepseek_model": str(tenant.get("deepseek_model") or "deepseek-chat"),
             "groq_api_key": str(tenant.get("groq_api_key") or ""),
             "groq_model": str(tenant.get("groq_model") or "llama-3.3-70b-versatile"),
+            "sarvam_api_key": str(tenant.get("sarvam_api_key") or ""),
+            "sarvam_model": str(tenant.get("sarvam_model") or "sarvam-105b"),
+            "default_ai_provider": str(tenant.get("default_ai_provider") or "auto"),
             "openrouter_api_key": str(tenant.get("openrouter_api_key") or ""),
             "openrouter_guard_model": str(tenant.get("openrouter_guard_model") or "meta-llama/llama-guard-4-12b"),
             "updated_at": str(tenant.get("updated_at") or _now_iso()),
         }
-        ok = self._upsert("wa_tenants", row, on_conflict="tenant_id")
-        if not ok and self._last_error:
+        for _ in range(5):
+            ok = self._upsert("wa_tenants", row, on_conflict="tenant_id")
+            if ok or not self._last_error:
+                break
             low_err = self._last_error.lower()
-            if "pgrst204" in low_err or "whatsapp_waba_id" in low_err:
-                row.pop("whatsapp_waba_id", None)
-                ok = self._upsert("wa_tenants", row, on_conflict="tenant_id")
+            if "pgrst204" not in low_err:
+                break
+            removed = False
+            for optional_col in ("sarvam_api_key", "sarvam_model", "default_ai_provider", "whatsapp_waba_id"):
+                if optional_col in row and optional_col in low_err:
+                    row.pop(optional_col, None)
+                    removed = True
+                    break
+            if not removed:
+                for optional_col in ("sarvam_api_key", "sarvam_model", "default_ai_provider", "whatsapp_waba_id"):
+                    row.pop(optional_col, None)
         return ok
 
     def save_message_node(self, msg: dict) -> bool:
@@ -950,8 +963,9 @@ class SupabaseStore:
                         billing_mode, plan_tier, plan_quota, plan_used, plan_expires_at, demo_used,
                         whatsapp_token, whatsapp_phone_number_id, whatsapp_verify_token, whatsapp_waba_id, meta_app_secret,
                         deepseek_api_key, deepseek_model, groq_api_key, groq_model,
+                        sarvam_api_key, sarvam_model, default_ai_provider,
                         openrouter_api_key, openrouter_guard_model
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tid, p.get("email", ""), p.get("full_name", ""), p.get("business_name", ""),
@@ -963,6 +977,8 @@ class SupabaseStore:
                         p.get("deepseek_api_key", ""),
                         p.get("deepseek_model", "deepseek-chat"), p.get("groq_api_key", ""),
                         p.get("groq_model", "llama-3.3-70b-versatile"),
+                        p.get("sarvam_api_key", ""), p.get("sarvam_model", "sarvam-105b"),
+                        p.get("default_ai_provider", "auto"),
                         p.get("openrouter_api_key", ""),
                         p.get("openrouter_guard_model", "meta-llama/llama-guard-4-12b"),
                     ),

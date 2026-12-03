@@ -116,6 +116,9 @@ async def receive_message(request: Request):
                         bot_active = db.is_bot_enabled_for_contact(sender)
 
                         if user_text and bot_active:
+                            sarvam_key = get_env_var("SARVAM_API_KEY")
+                            sarvam_model = get_env_var("SARVAM_MODEL", "sarvam-105b")
+                            default_ai_provider = get_env_var("DEFAULT_AI_PROVIDER", "auto")
                             deepseek_key = get_env_var("DEEPSEEK_API_KEY")
                             deepseek_model = get_env_var("DEEPSEEK_MODEL", "deepseek-chat")
                             groq_key = get_env_var("GROQ_API_KEY")
@@ -131,6 +134,9 @@ async def receive_message(request: Request):
                                 customer_id=sender,
                                 tenant_id="default",
                                 sender_name=sender_name,
+                                sarvam_api_key=sarvam_key,
+                                sarvam_model=sarvam_model,
+                                default_ai_provider=default_ai_provider,
                             )
                             
                             # 3. Send back to WhatsApp user

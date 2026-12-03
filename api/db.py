@@ -175,6 +175,9 @@ def init_db(force: bool = False):
                 deepseek_model TEXT DEFAULT 'deepseek-chat',
                 groq_api_key TEXT DEFAULT '',
                 groq_model TEXT DEFAULT 'llama-3.3-70b-versatile',
+                sarvam_api_key TEXT DEFAULT '',
+                sarvam_model TEXT DEFAULT 'sarvam-105b',
+                default_ai_provider TEXT DEFAULT 'auto',
                 openrouter_api_key TEXT DEFAULT '',
                 openrouter_guard_model TEXT DEFAULT 'meta-llama/llama-guard-4-12b',
                 meta_app_secret TEXT DEFAULT '',
@@ -182,7 +185,13 @@ def init_db(force: bool = False):
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        for tcol in ("meta_app_secret TEXT DEFAULT ''", "whatsapp_waba_id TEXT DEFAULT ''"):
+        for tcol in (
+            "meta_app_secret TEXT DEFAULT ''",
+            "whatsapp_waba_id TEXT DEFAULT ''",
+            "sarvam_api_key TEXT DEFAULT ''",
+            "sarvam_model TEXT DEFAULT 'sarvam-105b'",
+            "default_ai_provider TEXT DEFAULT 'auto'",
+        ):
             try:
                 cursor.execute(f"ALTER TABLE tenants ADD COLUMN {tcol}")
             except Exception:
@@ -521,6 +530,7 @@ def update_tenant_settings(tenant_id: str, **fields) -> dict:
         "business_name", "custom_system_prompt", "billing_mode",
         "whatsapp_token", "whatsapp_phone_number_id", "whatsapp_verify_token", "whatsapp_waba_id", "meta_app_secret",
         "deepseek_api_key", "deepseek_model", "groq_api_key", "groq_model",
+        "sarvam_api_key", "sarvam_model", "default_ai_provider",
         "openrouter_api_key", "openrouter_guard_model",
     }
     updates = {k: str(v).strip() for k, v in fields.items() if k in allowed and v is not None}
@@ -599,18 +609,67 @@ def find_tenant_for_webhook(tenant_id: str = "", phone_number_id: str = "", veri
             conn.close()
             return dict(r)
     if phone_number_id:
-        r = conn.execute("SELECT * FROM tenants WHERE whatsapp_phone_number_id = ? LIMIT 1", (phone_number_id.strip(),)).fetchone()
+        r = conn.execute(
+            "SELECT * FROM tenants WHERE TRIM(whatsapp_phone_number_id) = ? "
+            "ORDER BY CASE WHEN tenant_id = 'default' THEN 1 ELSE 0 END, updated_at DESC LIMIT 1",
+            (phone_number_id.strip(),),
+        ).fetchone()
         if r:
             conn.close()
             return dict(r)
     if verify_token:
-        r = conn.execute("SELECT * FROM tenants WHERE whatsapp_verify_token = ? LIMIT 1", (verify_token.strip(),)).fetchone()
+        r = conn.execute(
+            "SELECT * FROM tenants WHERE TRIM(whatsapp_verify_token) = ? "
+            "ORDER BY CASE WHEN tenant_id = 'default' THEN 1 ELSE 0 END, updated_at DESC LIMIT 1",
+            (verify_token.strip(),),
+        ).fetchone()
         if r:
             conn.close()
             return dict(r)
     r = conn.execute("SELECT * FROM tenants WHERE tenant_id = 'default' LIMIT 1").fetchone()
     conn.close()
     return dict(r) if r else {"tenant_id": "default"}
+
+
+def find_media_message_info(media_id: str) -> dict:
+    """Look up the owning tenant_id and original filename for a Meta WhatsApp media_id."""
+    clean = str(media_id or "").strip()
+    if not clean:
+        return {}
+    try:
+        init_db()
+        escaped = clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pat = f"%{escaped}%"
+        conn = get_connection()
+        row = conn.execute(
+            """
+            SELECT tenant_id, media_filename, media_type, media_url
+            FROM messages
+            WHERE media_url LIKE ? ESCAPE '\\' OR raw_payload LIKE ? ESCAPE '\\'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (pat, pat),
+        ).fetchone()
+        conn.close()
+        return dict(row) if row else {}
+    except Exception:
+        return {}
+
+
+def find_any_whatsapp_token() -> str:
+    """Fallback helper for unauthenticated media tags: return first configured Meta token in tenants."""
+    try:
+        init_db()
+        conn = get_connection()
+        row = conn.execute(
+            "SELECT whatsapp_token FROM tenants WHERE TRIM(COALESCE(whatsapp_token, '')) != '' "
+            "ORDER BY CASE WHEN tenant_id = 'default' THEN 1 ELSE 0 END, updated_at DESC LIMIT 1"
+        ).fetchone()
+        conn.close()
+        return str(row["whatsapp_token"]).strip() if row else ""
+    except Exception:
+        return ""
 
 
 def is_billing_window_active(tenant_id: str, phone_number: str) -> bool:
@@ -1064,7 +1123,7 @@ def get_conversations(tenant_id: str = "default"):
             SELECT
                 m1.phone_number,
                 COALESCE(
-                    (SELECT m_in.sender_name FROM messages m_in WHERE m_in.tenant_id = ? AND REPLACE(m_in.phone_number, '+', '') = REPLACE(m1.phone_number, '+', '') AND m_in.direction = 'inbound' ORDER BY m_in.id DESC LIMIT 1),
+                    (SELECT m_in.sender_name FROM messages m_in WHERE m_in.tenant_id = ? AND REPLACE(m_in.phone_number, '+', '') = REPLACE(m1.phone_number, '+', '') AND m_in.direction = 'inbound' ORDER BY REPLACE(SUBSTR(COALESCE(m_in.created_at, ''), 1, 19), 'T', ' ') DESC, m_in.id DESC LIMIT 1),
                     m1.sender_name,
                     'Customer'
                 ) as sender_name,
@@ -1084,16 +1143,19 @@ def get_conversations(tenant_id: str = "default"):
                 m1.status as last_status,
                 m1.channel as last_channel,
                 m1.created_at as last_time,
-                (SELECT m_in.created_at FROM messages m_in WHERE m_in.tenant_id = ? AND REPLACE(m_in.phone_number, '+', '') = REPLACE(m1.phone_number, '+', '') AND m_in.direction = 'inbound' ORDER BY m_in.id DESC LIMIT 1) as last_inbound_time,
+                (SELECT m_in.created_at FROM messages m_in WHERE m_in.tenant_id = ? AND REPLACE(m_in.phone_number, '+', '') = REPLACE(m1.phone_number, '+', '') AND m_in.direction = 'inbound' ORDER BY REPLACE(SUBSTR(COALESCE(m_in.created_at, ''), 1, 19), 'T', ' ') DESC, m_in.id DESC LIMIT 1) as last_inbound_time,
                 (SELECT COUNT(*) FROM messages m2 WHERE m2.tenant_id = ? AND REPLACE(m2.phone_number, '+', '') = REPLACE(m1.phone_number, '+', '')) as total_messages,
                 (SELECT COUNT(*) FROM messages m3 WHERE m3.tenant_id = ? AND REPLACE(m3.phone_number, '+', '') = REPLACE(m1.phone_number, '+', '') AND m3.direction = 'inbound') as inbound_count,
                 COALESCE((SELECT cs.bot_enabled FROM contact_settings cs WHERE cs.tenant_id = ? AND REPLACE(cs.phone_number, '+', '') = REPLACE(m1.phone_number, '+', '') LIMIT 1), 1) as bot_enabled
             FROM messages m1
             WHERE m1.tenant_id = ?
-              AND m1.id IN (
-                  SELECT MAX(id) FROM messages WHERE tenant_id = ? GROUP BY REPLACE(phone_number, '+', '')
+              AND m1.id = (
+                  SELECT m_top.id FROM messages m_top
+                  WHERE m_top.tenant_id = ? AND REPLACE(m_top.phone_number, '+', '') = REPLACE(m1.phone_number, '+', '')
+                  ORDER BY REPLACE(SUBSTR(COALESCE(m_top.created_at, ''), 1, 19), 'T', ' ') DESC, m_top.id DESC
+                  LIMIT 1
               )
-            ORDER BY m1.created_at DESC
+            ORDER BY REPLACE(SUBSTR(COALESCE(m1.created_at, ''), 1, 19), 'T', ' ') DESC, m1.id DESC
         """
         cursor.execute(query, (tid, tid, tid, tid, tid, tid, tid))
         rows = cursor.fetchall()
@@ -1141,10 +1203,10 @@ def get_messages(phone_number: str = None, limit: int = 500, tenant_id: str = "d
                     SELECT * FROM messages
                     WHERE tenant_id = ?
                       AND (phone_number = ? OR phone_number = ? OR REPLACE(phone_number, '+', '') = ?)
-                    ORDER BY created_at DESC, id DESC
+                    ORDER BY REPLACE(SUBSTR(COALESCE(created_at, ''), 1, 19), 'T', ' ') DESC, id DESC
                     LIMIT ?
                 )
-                ORDER BY created_at ASC, id ASC
+                ORDER BY REPLACE(SUBSTR(COALESCE(created_at, ''), 1, 19), 'T', ' ') ASC, id ASC
                 """,
                 (tid, phone_number, f"+{clean}", clean, limit),
             )
@@ -1153,7 +1215,7 @@ def get_messages(phone_number: str = None, limit: int = 500, tenant_id: str = "d
                 """
                 SELECT * FROM messages
                 WHERE tenant_id = ?
-                ORDER BY created_at DESC, id DESC
+                ORDER BY REPLACE(SUBSTR(COALESCE(created_at, ''), 1, 19), 'T', ' ') DESC, id DESC
                 LIMIT ?
                 """,
                 (tid, limit),
