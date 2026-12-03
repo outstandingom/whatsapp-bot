@@ -39,6 +39,7 @@ try:
         send_meta_whatsapp_media,
         download_meta_media,
         discover_meta_waba_id,
+        inspect_meta_token_and_waba,
         fetch_meta_templates,
         create_meta_template,
         delete_meta_template,
@@ -63,6 +64,7 @@ except ImportError:
         send_meta_whatsapp_media,
         download_meta_media,
         discover_meta_waba_id,
+        inspect_meta_token_and_waba,
         fetch_meta_templates,
         create_meta_template,
         delete_meta_template,
@@ -190,20 +192,54 @@ def _resolve_tenant_credentials(tenant: dict) -> dict:
 
 async def _resolve_or_discover_waba_id(tenant: dict, creds: dict) -> str:
     """Return configured WABA ID or auto-discover and cache it from Meta Graph API."""
-    if creds.get("whatsapp_waba_id"):
-        return creds["whatsapp_waba_id"]
+    pid = (creds.get("whatsapp_phone_number_id") or "").strip()
+    cur_waba = (creds.get("whatsapp_waba_id") or "").strip()
+    if cur_waba and cur_waba != pid:
+        return cur_waba
     if not creds.get("whatsapp_token"):
         return ""
     found = await asyncio.to_thread(
         discover_meta_waba_id,
         creds["whatsapp_token"],
-        creds.get("whatsapp_phone_number_id", ""),
+        pid,
     )
     if found:
         tid = creds.get("tenant_id") or (tenant or {}).get("tenant_id") or "default"
         db.update_tenant_settings(tid, whatsapp_waba_id=found)
         creds["whatsapp_waba_id"] = found
     return found
+
+
+async def _recover_waba_on_error(tenant: dict, creds: dict, current_waba_id: str, raw_err: str) -> tuple[str, str]:
+    """On Meta #100 object/permission errors, resolve Business Portfolio ID -> WABA ID or return actionable fix hint."""
+    err_str = str(raw_err or "").strip()
+    low = err_str.lower()
+    if not any(tok in low for tok in ("#100", "unsupported post request", "unsupported get request", "does not exist", "missing permissions")):
+        return "", err_str
+
+    diag = await asyncio.to_thread(
+        inspect_meta_token_and_waba,
+        creds.get("whatsapp_token", ""),
+        current_waba_id,
+        creds.get("whatsapp_phone_number_id", ""),
+    )
+    resolved = str(diag.get("resolved_waba_id") or "").strip()
+    if resolved and resolved != str(current_waba_id or "").strip():
+        tid = creds.get("tenant_id") or (tenant or {}).get("tenant_id") or "default"
+        db.update_tenant_settings(tid, whatsapp_waba_id=resolved)
+        creds["whatsapp_waba_id"] = resolved
+        if (tenant or {}).get("is_admin"):
+            os.environ["WHATSAPP_WABA_ID"] = resolved
+            try:
+                set_key(ENV_PATH, "WHATSAPP_WABA_ID", resolved)
+            except Exception:
+                pass
+        return resolved, ""
+
+    hint = str(diag.get("hint") or "").strip()
+    if hint:
+        return "", f"{err_str}\n\nFix: {hint}"
+    return "", err_str
 
 
 def _pick_real_recipient_name(explicit_name: str, profile: dict, phone_key: str) -> str:
@@ -1171,6 +1207,23 @@ async def add_template(request: Request):
                 data.get("header_text", ""),
                 data.get("footer_text", ""),
             )
+            if not meta_ok:
+                alt_waba, enriched_err = await _recover_waba_on_error(tenant, creds, waba_id, str(meta_res))
+                if alt_waba:
+                    waba_id = alt_waba
+                    meta_ok, meta_res = await asyncio.to_thread(
+                        create_meta_template,
+                        waba_id,
+                        creds["whatsapp_token"],
+                        title,
+                        data.get("meta_category", "UTILITY"),
+                        data.get("meta_language", "en_US"),
+                        content,
+                        data.get("header_text", ""),
+                        data.get("footer_text", ""),
+                    )
+                else:
+                    meta_res = enriched_err
             meta_submission = {
                 "ok": meta_ok,
                 "result": meta_res if meta_ok else None,
@@ -1210,6 +1263,14 @@ async def get_meta_templates_endpoint(request: Request):
         })
 
     ok, result = await asyncio.to_thread(fetch_meta_templates, waba_id, creds["whatsapp_token"])
+    if not ok:
+        alt_waba, enriched_err = await _recover_waba_on_error(tenant, creds, waba_id, str(result))
+        if alt_waba:
+            waba_id = alt_waba
+            ok, result = await asyncio.to_thread(fetch_meta_templates, waba_id, creds["whatsapp_token"])
+        else:
+            result = enriched_err
+
     return JSONResponse({
         "success": ok,
         "waba_id": waba_id,
@@ -1257,6 +1318,26 @@ async def create_meta_template_endpoint(request: Request):
         footer_text,
     )
     if not ok:
+        alt_waba, enriched_err = await _recover_waba_on_error(tenant, creds, waba_id, str(result))
+        if alt_waba:
+            waba_id = alt_waba
+            ok, result = await asyncio.to_thread(
+                create_meta_template,
+                waba_id,
+                creds["whatsapp_token"],
+                name,
+                category,
+                language,
+                body_text,
+                header_text,
+                footer_text,
+            )
+            if not ok:
+                _, result = await _recover_waba_on_error(tenant, creds, waba_id, str(result))
+        else:
+            result = enriched_err
+
+    if not ok:
         return JSONResponse({"success": False, "error": str(result)}, status_code=400)
 
     local_id = None
@@ -1288,6 +1369,14 @@ async def delete_meta_template_endpoint(request: Request, name: str = Query(...)
         return JSONResponse({"success": False, "error": "Meta Access Token or WABA ID not configured."}, status_code=400)
 
     ok, result = await asyncio.to_thread(delete_meta_template, waba_id, creds["whatsapp_token"], name)
+    if not ok:
+        alt_waba, enriched_err = await _recover_waba_on_error(tenant, creds, waba_id, str(result))
+        if alt_waba:
+            waba_id = alt_waba
+            ok, result = await asyncio.to_thread(delete_meta_template, waba_id, creds["whatsapp_token"], name)
+        else:
+            result = enriched_err
+
     if not ok:
         return JSONResponse({"success": False, "error": str(result)}, status_code=400)
     return JSONResponse({"success": True, "message": f"Deleted Meta template '{name}'."})

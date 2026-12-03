@@ -135,51 +135,148 @@ def parse_meta_error(res_text: str) -> str:
     return raw[:300]
 
 
-def discover_meta_waba_id(token: str = None, phone_id: str = None) -> str:
-    """Auto-discover the WhatsApp Business Account (WABA) ID from a Meta System User / Cloud token."""
+def inspect_meta_token_and_waba(token: str = None, candidate_id: str = "", phone_id: str = "") -> dict:
+    """
+    Inspect a Meta token + candidate ID to resolve a real WABA ID (even if user pasted a Meta
+    Business Portfolio ID) and return actionable permission diagnostics on #100 errors.
+    """
     tok = (token or get_env_var("WHATSAPP_TOKEN")).strip()
+    cand = str(candidate_id or "").strip()
+    pid = str(phone_id or "").strip()
     if not tok:
-        return ""
+        return {
+            "resolved_waba_id": "",
+            "has_management_scope": False,
+            "authorized_waba_ids": [],
+            "note": "",
+            "hint": "Connect your Meta WhatsApp Access Token in Settings first.",
+        }
 
     api_ver = get_meta_api_version()
     headers = {"Authorization": f"Bearer {tok}"}
 
+    resolved_waba_id = ""
+    note = ""
+    has_mgmt = False
+    debug_ok = False
+    mgmt_targets: list[str] = []
+    msg_targets: list[str] = []
+
     try:
         with httpx.Client(timeout=8.0) as client:
-            # 1. Token debug_token granular_scopes (most reliable for System User tokens)
+            # A. If candidate_id looks like a Meta Business Portfolio ID, resolve owned/client WABAs
+            if cand and cand != pid:
+                for edge in ("owned_whatsapp_business_accounts", "client_whatsapp_business_accounts"):
+                    if resolved_waba_id:
+                        break
+                    try:
+                        edge_url = f"https://graph.facebook.com/{api_ver}/{cand}/{edge}"
+                        r_edge = client.get(edge_url, headers=headers, params={"fields": "id,name"})
+                        if r_edge.status_code == 200:
+                            wabas = r_edge.json().get("data", []) or []
+                            for w in wabas:
+                                wid = str((w or {}).get("id") or "").strip()
+                                if wid and wid != pid:
+                                    resolved_waba_id = wid
+                                    note = f"Auto-resolved WABA ID {wid} from Business ID {cand}"
+                                    break
+                    except Exception as e:
+                        logger.debug(f"[WABA Inspect] {edge} fallback: {e}")
+
+            # B. Inspect debug_token scopes & granular_scopes
             try:
                 dbg_url = f"https://graph.facebook.com/{api_ver}/debug_token"
                 res = client.get(dbg_url, headers=headers, params={"input_token": tok, "access_token": tok})
                 if res.status_code == 200:
-                    scopes = res.json().get("data", {}).get("granular_scopes", []) or []
-                    for sc in scopes:
-                        if sc.get("scope") in ("whatsapp_business_management", "whatsapp_business_messaging"):
-                            tids = sc.get("target_ids") or []
-                            if tids:
-                                return str(tids[0]).strip()
+                    debug_ok = True
+                    ddata = res.json().get("data", {}) or {}
+                    scopes = [str(s) for s in (ddata.get("scopes") or [])]
+                    gscopes = ddata.get("granular_scopes") or []
+                    if "whatsapp_business_management" in scopes:
+                        has_mgmt = True
+                    for sc in gscopes:
+                        if not isinstance(sc, dict):
+                            continue
+                        sname = str(sc.get("scope") or "")
+                        tids = [str(x).strip() for x in (sc.get("target_ids") or []) if str(x).strip() and str(x).strip() != pid]
+                        if sname == "whatsapp_business_management":
+                            has_mgmt = True
+                            for tid_val in tids:
+                                if tid_val not in mgmt_targets:
+                                    mgmt_targets.append(tid_val)
+                        elif sname == "whatsapp_business_messaging":
+                            for tid_val in tids:
+                                if tid_val not in msg_targets:
+                                    msg_targets.append(tid_val)
+                    if not resolved_waba_id:
+                        if mgmt_targets:
+                            resolved_waba_id = mgmt_targets[0]
+                        elif msg_targets:
+                            resolved_waba_id = msg_targets[0]
             except Exception as e:
-                logger.debug(f"[WABA Discover] debug_token fallback: {e}")
+                logger.debug(f"[WABA Inspect] debug_token fallback: {e}")
 
-            # 2. Owned WABA lookup via me/businesses
-            try:
-                biz_url = f"https://graph.facebook.com/{api_ver}/me/businesses"
-                res2 = client.get(
-                    biz_url,
-                    headers=headers,
-                    params={"fields": "owned_whatsapp_business_accounts{id,name}"},
-                )
-                if res2.status_code == 200:
-                    businesses = res2.json().get("data", []) or []
-                    for b in businesses:
-                        wabas = (b.get("owned_whatsapp_business_accounts") or {}).get("data", []) or []
-                        if wabas and wabas[0].get("id"):
-                            return str(wabas[0]["id"]).strip()
-            except Exception as e:
-                logger.debug(f"[WABA Discover] me/businesses fallback: {e}")
+            # C. Fallback via me/businesses
+            if not resolved_waba_id:
+                try:
+                    biz_url = f"https://graph.facebook.com/{api_ver}/me/businesses"
+                    res2 = client.get(
+                        biz_url,
+                        headers=headers,
+                        params={"fields": "id,name,owned_whatsapp_business_accounts{id,name}"},
+                    )
+                    if res2.status_code == 200:
+                        businesses = res2.json().get("data", []) or []
+                        for b in businesses:
+                            wabas = ((b or {}).get("owned_whatsapp_business_accounts") or {}).get("data", []) or []
+                            for w in wabas:
+                                wid = str((w or {}).get("id") or "").strip()
+                                if wid and wid != pid:
+                                    resolved_waba_id = wid
+                                    break
+                            if resolved_waba_id:
+                                break
+                except Exception as e:
+                    logger.debug(f"[WABA Inspect] me/businesses fallback: {e}")
     except Exception as e:
-        logger.warning(f"[WABA Discover] Unexpected error: {e}")
+        logger.warning(f"[WABA Inspect] Unexpected error: {e}")
 
-    return ""
+    if cand and pid and cand == pid:
+        hint = (
+            "You entered your Phone Number ID in the WABA ID field. Use your WhatsApp Business Account ID "
+            "(WABA ID) from Meta Developers → WhatsApp → API Setup instead."
+        )
+    elif debug_ok and not has_mgmt:
+        hint = (
+            "Your Meta Access Token is missing the 'whatsapp_business_management' permission. In Meta Business "
+            "Settings → Users → System Users → Generate New Token, enable BOTH 'whatsapp_business_messaging' "
+            "and 'whatsapp_business_management', and assign your WhatsApp Account asset with Full Control."
+        )
+    elif mgmt_targets and cand and cand not in mgmt_targets:
+        hint = (
+            f"ID '{cand}' is not an authorized WABA for this token (likely a Meta Business Portfolio ID or wrong account). "
+            f"Authorized WABA ID(s): {', '.join(mgmt_targets)}."
+        )
+    else:
+        hint = (
+            "Verify that this ID is your WhatsApp Business Account ID (WABA ID from Meta Developers → WhatsApp → "
+            "API Setup — NOT your Business Portfolio ID or Phone Number ID) and that your System User has "
+            "'whatsapp_business_management' permission on this WhatsApp Account."
+        )
+
+    return {
+        "resolved_waba_id": resolved_waba_id,
+        "has_management_scope": has_mgmt,
+        "authorized_waba_ids": mgmt_targets or msg_targets,
+        "note": note,
+        "hint": hint,
+    }
+
+
+def discover_meta_waba_id(token: str = None, phone_id: str = None, candidate_id: str = "") -> str:
+    """Auto-discover the WhatsApp Business Account (WABA) ID from a Meta System User / Cloud token."""
+    diag = inspect_meta_token_and_waba(token=token, candidate_id=candidate_id, phone_id=phone_id or "")
+    return str(diag.get("resolved_waba_id") or "")
 
 
 def sanitize_meta_template_name(raw_name: str) -> str:
