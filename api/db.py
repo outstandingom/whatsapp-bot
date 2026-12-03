@@ -181,6 +181,12 @@ def init_db(force: bool = False):
                 openrouter_api_key TEXT DEFAULT '',
                 openrouter_guard_model TEXT DEFAULT 'meta-llama/llama-guard-4-12b',
                 meta_app_secret TEXT DEFAULT '',
+                instagram_access_token TEXT DEFAULT '',
+                instagram_account_id TEXT DEFAULT '',
+                instagram_username TEXT DEFAULT '',
+                instagram_app_id TEXT DEFAULT '',
+                instagram_app_secret TEXT DEFAULT '',
+                instagram_verify_token TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -191,6 +197,12 @@ def init_db(force: bool = False):
             "sarvam_api_key TEXT DEFAULT ''",
             "sarvam_model TEXT DEFAULT 'sarvam-105b'",
             "default_ai_provider TEXT DEFAULT 'auto'",
+            "instagram_access_token TEXT DEFAULT ''",
+            "instagram_account_id TEXT DEFAULT ''",
+            "instagram_username TEXT DEFAULT ''",
+            "instagram_app_id TEXT DEFAULT ''",
+            "instagram_app_secret TEXT DEFAULT ''",
+            "instagram_verify_token TEXT DEFAULT ''",
         ):
             try:
                 cursor.execute(f"ALTER TABLE tenants ADD COLUMN {tcol}")
@@ -531,6 +543,8 @@ def update_tenant_settings(tenant_id: str, **fields) -> dict:
         "whatsapp_token", "whatsapp_phone_number_id", "whatsapp_verify_token", "whatsapp_waba_id", "meta_app_secret",
         "deepseek_api_key", "deepseek_model", "groq_api_key", "groq_model",
         "sarvam_api_key", "sarvam_model", "default_ai_provider",
+        "instagram_access_token", "instagram_account_id", "instagram_username",
+        "instagram_app_id", "instagram_app_secret", "instagram_verify_token",
         "openrouter_api_key", "openrouter_guard_model",
     }
     updates = {k: str(v).strip() for k, v in fields.items() if k in allowed and v is not None}
@@ -622,6 +636,47 @@ def find_tenant_for_webhook(tenant_id: str = "", phone_number_id: str = "", veri
             "SELECT * FROM tenants WHERE TRIM(whatsapp_verify_token) = ? "
             "ORDER BY CASE WHEN tenant_id = 'default' THEN 1 ELSE 0 END, updated_at DESC LIMIT 1",
             (verify_token.strip(),),
+        ).fetchone()
+        if r:
+            conn.close()
+            return dict(r)
+    r = conn.execute("SELECT * FROM tenants WHERE tenant_id = 'default' LIMIT 1").fetchone()
+    conn.close()
+    return dict(r) if r else {"tenant_id": "default"}
+
+
+def find_tenant_for_instagram_webhook(tenant_id: str = "", ig_account_id: str = "", verify_token: str = "") -> dict:
+    """Resolve tenant for an incoming Instagram Business webhook GET/POST request."""
+    init_db()
+    conn = get_connection()
+    if tenant_id:
+        r = conn.execute("SELECT * FROM tenants WHERE tenant_id = ? LIMIT 1", (tenant_id.strip(),)).fetchone()
+        if r:
+            conn.close()
+            return dict(r)
+    if ig_account_id:
+        r = conn.execute(
+            "SELECT * FROM tenants WHERE TRIM(instagram_account_id) = ? "
+            "ORDER BY CASE WHEN tenant_id = 'default' THEN 1 ELSE 0 END, updated_at DESC LIMIT 1",
+            (ig_account_id.strip(),),
+        ).fetchone()
+        if r:
+            conn.close()
+            return dict(r)
+    if verify_token:
+        tok = verify_token.strip()
+        r = conn.execute(
+            "SELECT * FROM tenants WHERE TRIM(instagram_verify_token) = ? "
+            "ORDER BY CASE WHEN tenant_id = 'default' THEN 1 ELSE 0 END, updated_at DESC LIMIT 1",
+            (tok,),
+        ).fetchone()
+        if r:
+            conn.close()
+            return dict(r)
+        r = conn.execute(
+            "SELECT * FROM tenants WHERE TRIM(whatsapp_verify_token) = ? "
+            "ORDER BY CASE WHEN tenant_id = 'default' THEN 1 ELSE 0 END, updated_at DESC LIMIT 1",
+            (tok,),
         ).fetchone()
         if r:
             conn.close()
@@ -1653,8 +1708,12 @@ _PROFILE_PLACEHOLDERS = {
 
 
 def normalize_phone_key(phone_number: str) -> str:
-    """Normalize phone number into canonical digits (prepending 91 for 10-digit Indian mobiles)."""
-    digits = re.sub(r"\D", "", str(phone_number or ""))
+    """Normalize phone number into canonical digits (prepending 91 for 10-digit Indian mobiles), preserving ig:<IGSID>."""
+    raw = str(phone_number or "").strip()
+    if raw.lower().startswith("ig:"):
+        ig_id = re.sub(r"[^a-zA-Z0-9._-]", "", raw[3:])
+        return f"ig:{ig_id}" if ig_id else ""
+    digits = re.sub(r"\D", "", raw)
     if not digits:
         return ""
     if digits.startswith("00") and 12 <= len(digits) <= 17:

@@ -298,6 +298,12 @@ class SupabaseStore:
             "whatsapp_verify_token": str(tenant.get("whatsapp_verify_token") or ""),
             "whatsapp_waba_id": str(tenant.get("whatsapp_waba_id") or ""),
             "meta_app_secret": str(tenant.get("meta_app_secret") or ""),
+            "instagram_access_token": str(tenant.get("instagram_access_token") or ""),
+            "instagram_account_id": str(tenant.get("instagram_account_id") or ""),
+            "instagram_username": str(tenant.get("instagram_username") or ""),
+            "instagram_app_id": str(tenant.get("instagram_app_id") or ""),
+            "instagram_app_secret": str(tenant.get("instagram_app_secret") or ""),
+            "instagram_verify_token": str(tenant.get("instagram_verify_token") or ""),
             "deepseek_api_key": str(tenant.get("deepseek_api_key") or ""),
             "deepseek_model": str(tenant.get("deepseek_model") or "deepseek-chat"),
             "groq_api_key": str(tenant.get("groq_api_key") or ""),
@@ -309,7 +315,19 @@ class SupabaseStore:
             "openrouter_guard_model": str(tenant.get("openrouter_guard_model") or "meta-llama/llama-guard-4-12b"),
             "updated_at": str(tenant.get("updated_at") or _now_iso()),
         }
-        for _ in range(5):
+        optional_cols = (
+            "instagram_access_token",
+            "instagram_account_id",
+            "instagram_username",
+            "instagram_app_id",
+            "instagram_app_secret",
+            "instagram_verify_token",
+            "sarvam_api_key",
+            "sarvam_model",
+            "default_ai_provider",
+            "whatsapp_waba_id",
+        )
+        for _ in range(12):
             ok = self._upsert("wa_tenants", row, on_conflict="tenant_id")
             if ok or not self._last_error:
                 break
@@ -317,13 +335,13 @@ class SupabaseStore:
             if "pgrst204" not in low_err:
                 break
             removed = False
-            for optional_col in ("sarvam_api_key", "sarvam_model", "default_ai_provider", "whatsapp_waba_id"):
+            for optional_col in optional_cols:
                 if optional_col in row and optional_col in low_err:
                     row.pop(optional_col, None)
                     removed = True
                     break
             if not removed:
-                for optional_col in ("sarvam_api_key", "sarvam_model", "default_ai_provider", "whatsapp_waba_id"):
+                for optional_col in optional_cols:
                     row.pop(optional_col, None)
         return ok
 
@@ -962,10 +980,12 @@ class SupabaseStore:
                         tenant_id, email, full_name, business_name, custom_system_prompt,
                         billing_mode, plan_tier, plan_quota, plan_used, plan_expires_at, demo_used,
                         whatsapp_token, whatsapp_phone_number_id, whatsapp_verify_token, whatsapp_waba_id, meta_app_secret,
+                        instagram_access_token, instagram_account_id, instagram_username,
+                        instagram_app_id, instagram_app_secret, instagram_verify_token,
                         deepseek_api_key, deepseek_model, groq_api_key, groq_model,
                         sarvam_api_key, sarvam_model, default_ai_provider,
                         openrouter_api_key, openrouter_guard_model
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tid, p.get("email", ""), p.get("full_name", ""), p.get("business_name", ""),
@@ -974,6 +994,9 @@ class SupabaseStore:
                         p.get("plan_expires_at", ""), int(p.get("demo_used") or 0),
                         p.get("whatsapp_token", ""), p.get("whatsapp_phone_number_id", ""),
                         p.get("whatsapp_verify_token", ""), p.get("whatsapp_waba_id", ""), p.get("meta_app_secret", ""),
+                        p.get("instagram_access_token", ""), p.get("instagram_account_id", ""),
+                        p.get("instagram_username", ""), p.get("instagram_app_id", ""),
+                        p.get("instagram_app_secret", ""), p.get("instagram_verify_token", ""),
                         p.get("deepseek_api_key", ""),
                         p.get("deepseek_model", "deepseek-chat"), p.get("groq_api_key", ""),
                         p.get("groq_model", "llama-3.3-70b-versatile"),

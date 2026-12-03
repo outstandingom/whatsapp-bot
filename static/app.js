@@ -993,6 +993,10 @@ function deleteChatFromMenu() {
                     else dirIcon = '<i class="fas fa-check text-slate-400 mr-1 text-[10px]"></i>';
                 }
                 const avatarBg = getAvatarColor(c.phone_number);
+                const isIgContact = String(c.phone_number || '').toLowerCase().startsWith('ig:') || String(c.last_channel || '').toLowerCase().startsWith('instagram');
+                const chanBadge = isIgContact
+                    ? '<span class="text-[9px] bg-pink-100 text-pink-700 font-bold px-1.5 py-0.2 rounded" title="Instagram Business DM / Comment"><i class="fab fa-instagram mr-0.5"></i>IG</span>'
+                    : '';
                 const isBotActive = c.bot_enabled !== 0 && c.bot_enabled !== false;
                 const botBadge = isBotActive
                     ? '<span class="text-[9px] bg-emerald-100 text-emerald-700 font-bold px-1.5 py-0.2 rounded" title="AI Bot is auto-replying">AI</span>'
@@ -1008,6 +1012,7 @@ function deleteChatFromMenu() {
                             <div class="flex items-center justify-between">
                                 <div class="flex items-center space-x-1.5 truncate">
                                     <h4 class="text-xs font-bold text-slate-900 truncate">${escapeHtml(c.sender_name || c.phone_number)}</h4>
+                                    ${chanBadge}
                                     ${botBadge}
                                 </div>
                                 <span class="text-[10px] text-slate-400 font-mono">${formatTime(c.last_time)}</span>
@@ -1049,14 +1054,15 @@ function deleteChatFromMenu() {
             currentPhone = phone;
             currentContactName = name || phone;
             toggleSelectMode(false);
+            const isIg = String(phone || '').toLowerCase().startsWith('ig:') || String(channel || '').toLowerCase().startsWith('instagram');
             document.getElementById('active-name').innerText = currentContactName;
-            document.getElementById('active-phone').innerText = phone;
+            document.getElementById('active-phone').innerText = isIg ? `IG • ${String(phone).replace(/^ig:/i, '')}` : phone;
             document.getElementById('active-avatar').innerHTML = getInitials(name || phone);
             document.getElementById('active-avatar').className = `w-9 h-9 md:w-10 md:h-10 rounded-full ${getAvatarColor(phone)} flex items-center justify-center text-white font-bold shadow-sm text-xs md:text-sm flex-shrink-0`;
             
             const badge = document.getElementById('active-channel-badge');
             badge.classList.remove('hidden');
-            badge.innerText = (channel || 'WHATSAPP').toUpperCase().replace('_', ' ');
+            badge.innerText = (channel || (isIg ? 'INSTAGRAM' : 'WHATSAPP')).toUpperCase().replace(/_/g, ' ');
 
             // Update 24-Hour Free Window UI for Active Contact
             const activeConv = (allConversations || []).find(c => c.phone_number === phone);
@@ -2906,15 +2912,19 @@ function deleteChatFromMenu() {
             }
         }
 
-        function copyTenantWebhookUrl() {
-            const el = document.getElementById('set-webhook-url-box');
+        function copyTextFromInput(inputId, msgPrefix = 'Copied: ') {
+            const el = document.getElementById(inputId);
             if (!el) return;
             navigator.clipboard.writeText(el.value).then(() => {
-                alert('Webhook callback URL copied: ' + el.value);
+                alert(msgPrefix + el.value);
             }).catch(() => {
                 el.select();
                 document.execCommand('copy');
             });
+        }
+
+        function copyTenantWebhookUrl() {
+            copyTextFromInput('set-webhook-url-box', 'Webhook callback URL copied: ');
         }
 
         // Settings Modal
@@ -2926,9 +2936,13 @@ function deleteChatFromMenu() {
                 const bnEl = document.getElementById('set-business-name');
                 const cpEl = document.getElementById('set-custom-prompt');
                 const whEl = document.getElementById('set-webhook-url-box');
+                const igRedirEl = document.getElementById('set-ig-redirect-url-box');
+                const igWhEl = document.getElementById('set-ig-webhook-url-box');
                 if (bnEl) bnEl.value = s.business_name || '';
                 if (cpEl) cpEl.value = s.custom_system_prompt || '';
                 if (whEl) whEl.value = s.webhook_url || `${window.location.origin}/api/webhook`;
+                if (igRedirEl) igRedirEl.value = s.instagram_redirect_url || `${window.location.origin}/api/instagram/auth/callback`;
+                if (igWhEl) igWhEl.value = s.instagram_webhook_url || `${window.location.origin}/api/instagram/webhook`;
 
                 if (s.sarvam_api_key_set && document.getElementById('set-sarvam-key')) {
                     document.getElementById('set-sarvam-key').placeholder = `Configured: ${s.sarvam_api_key_masked}`;
@@ -2958,6 +2972,23 @@ function deleteChatFromMenu() {
                 }
                 const whTokLbl = document.getElementById('webhook-token-label');
                 if (whTokLbl) whTokLbl.innerText = s.whatsapp_verify_token || '(configured in Settings)';
+
+                const igTokEl = document.getElementById('set-ig-token');
+                const igAccEl = document.getElementById('set-ig-account-id');
+                const igAppEl = document.getElementById('set-ig-app-id');
+                const igSecEl = document.getElementById('set-ig-app-secret');
+                const igVerEl = document.getElementById('set-ig-verify-token');
+                const igBadge = document.getElementById('set-ig-status-badge');
+                if (igTokEl && s.instagram_access_token_set) igTokEl.placeholder = `Configured: ${s.instagram_access_token_masked}`;
+                if (igAccEl) igAccEl.value = s.instagram_account_id || '';
+                if (igAppEl) igAppEl.value = s.instagram_app_id || '';
+                if (igSecEl && s.instagram_app_secret_set) igSecEl.placeholder = `Configured: ${s.instagram_app_secret_masked}`;
+                if (igVerEl) igVerEl.value = s.instagram_verify_token || '';
+                if (igBadge) {
+                    igBadge.textContent = s.instagram_username
+                        ? `Connected @${s.instagram_username}`
+                        : (s.instagram_access_token_set ? 'Connected (Token Active)' : 'DM + Comments AI');
+                }
 
                 const orSec = document.getElementById('set-openrouter-section');
                 if (orSec) {
@@ -3001,6 +3032,11 @@ function deleteChatFromMenu() {
             const wabaId = (document.getElementById('set-meta-waba-id')?.value || '').trim();
             const verifyToken = document.getElementById('set-meta-verify-token').value.trim();
             const metaAppSecret = (document.getElementById('set-meta-app-secret')?.value || '').trim();
+            const igToken = (document.getElementById('set-ig-token')?.value || '').trim();
+            const igAccountId = (document.getElementById('set-ig-account-id')?.value || '').trim();
+            const igAppId = (document.getElementById('set-ig-app-id')?.value || '').trim();
+            const igAppSecret = (document.getElementById('set-ig-app-secret')?.value || '').trim();
+            const igVerifyToken = (document.getElementById('set-ig-verify-token')?.value || '').trim();
             const orSec = document.getElementById('set-openrouter-section');
             const orKey = (orSec && !orSec.classList.contains('hidden')) ? (document.getElementById('set-openrouter-key')?.value || '').trim() : '';
             const orModel = (orSec && !orSec.classList.contains('hidden')) ? (document.getElementById('set-openrouter-model')?.value || '') : '';
@@ -3022,9 +3058,14 @@ function deleteChatFromMenu() {
                 whatsapp_token: metaToken,
                 whatsapp_phone_number_id: phoneId,
                 whatsapp_waba_id: wabaId,
-                whatsapp_verify_token: verifyToken
+                whatsapp_verify_token: verifyToken,
+                instagram_account_id: igAccountId,
+                instagram_app_id: igAppId,
+                instagram_verify_token: igVerifyToken
             };
             if (metaAppSecret) bodyPayload.meta_app_secret = metaAppSecret;
+            if (igToken) bodyPayload.instagram_access_token = igToken;
+            if (igAppSecret) bodyPayload.instagram_app_secret = igAppSecret;
             if (orKey) bodyPayload.openrouter_api_key = orKey;
             if (orModel) bodyPayload.openrouter_guard_model = orModel;
 

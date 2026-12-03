@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import json
 import time
 import hmac
@@ -47,6 +48,13 @@ try:
         parse_meta_error,
         UPLOAD_DIR,
     )
+    from api.instagram_service import (
+        exchange_instagram_oauth_code,
+        fetch_instagram_user_profile,
+        send_instagram_dm,
+        reply_to_instagram_comment,
+        parse_instagram_error,
+    )
 except ImportError:
     import db
     from bot_engine import generate_ai_reply
@@ -71,6 +79,13 @@ except ImportError:
         send_meta_whatsapp_template,
         parse_meta_error,
         UPLOAD_DIR,
+    )
+    from instagram_service import (
+        exchange_instagram_oauth_code,
+        fetch_instagram_user_profile,
+        send_instagram_dm,
+        reply_to_instagram_comment,
+        parse_instagram_error,
     )
 
 neo4j_store = get_cloud_store()
@@ -179,6 +194,21 @@ def _resolve_tenant_credentials(tenant: dict) -> dict:
     verify_token = own_verify_token or get_env_var("WHATSAPP_VERIFY_TOKEN", "")
     own_secret = (tenant.get("meta_app_secret") or "").strip()
     app_secret = own_secret or (get_env_var("META_APP_SECRET", "") if (is_admin or not has_own_meta) else "")
+
+    own_ig_token = (tenant.get("instagram_access_token") or "").strip()
+    own_ig_account_id = (tenant.get("instagram_account_id") or "").strip()
+    own_ig_username = (tenant.get("instagram_username") or "").strip()
+    own_ig_app_id = (tenant.get("instagram_app_id") or "").strip()
+    own_ig_secret = (tenant.get("instagram_app_secret") or "").strip()
+    own_ig_verify = (tenant.get("instagram_verify_token") or "").strip()
+
+    ig_access_token = own_ig_token or (get_env_var("INSTAGRAM_ACCESS_TOKEN", "") if is_admin else "")
+    ig_account_id = own_ig_account_id or (get_env_var("INSTAGRAM_ACCOUNT_ID", "") if is_admin else "")
+    ig_username = own_ig_username or (get_env_var("INSTAGRAM_USERNAME", "") if is_admin else "")
+    ig_app_id = own_ig_app_id or get_env_var("INSTAGRAM_APP_ID", "")
+    ig_app_secret = own_ig_secret or get_env_var("INSTAGRAM_APP_SECRET", "") or app_secret
+    ig_verify_token = own_ig_verify or (get_env_var("INSTAGRAM_VERIFY_TOKEN", "") if is_admin else "") or verify_token
+
     return {
         "tenant_id": tid,
         "sarvam_api_key": sarvam_key,
@@ -196,6 +226,12 @@ def _resolve_tenant_credentials(tenant: dict) -> dict:
         "whatsapp_waba_id": wa_waba_id,
         "meta_app_secret": app_secret,
         "has_own_meta": has_own_meta,
+        "instagram_access_token": ig_access_token,
+        "instagram_account_id": ig_account_id,
+        "instagram_username": ig_username,
+        "instagram_app_id": ig_app_id,
+        "instagram_app_secret": ig_app_secret,
+        "instagram_verify_token": ig_verify_token,
     }
 
 
@@ -601,8 +637,247 @@ async def _verify_meta_webhook_impl(
     return PlainTextResponse(content="Forbidden: Verification token mismatch or unconfigured", status_code=403)
 
 
+async def _process_instagram_dm_job(job: dict):
+    """Background worker handler for incoming Instagram Direct Messages (IGSID scoped as ig:<id>)."""
+    tid = str(job.get("tenant_id") or "default")
+    tenant = db.get_tenant(tid)
+    creds = _resolve_tenant_credentials(tenant)
+    sender_id = str(job.get("sender_id") or "").strip()
+    if not sender_id:
+        return
+
+    ig_key = f"ig:{sender_id}"
+    ig_token = creds.get("instagram_access_token", "")
+    ig_account_id = str(job.get("entry_id") or creds.get("instagram_account_id") or "me").strip() or "me"
+    msg = dict(job.get("msg") or {})
+    incoming_mid = str(msg.get("mid") or job.get("event_id") or "").strip()
+
+    user_text = str(msg.get("text") or "").strip()
+    media_type = None
+    media_url = None
+    media_filename = None
+    voice_disabled_reply = ""
+
+    attachments = msg.get("attachments") or []
+    if attachments and isinstance(attachments, list) and isinstance(attachments[0], dict):
+        att = attachments[0]
+        att_type = str(att.get("type") or "").strip().lower()
+        att_url = str((att.get("payload") or {}).get("url") or "").strip()
+        if att_type in ("image", "photo"):
+            media_type = "image"
+            media_url = att_url
+            if not user_text:
+                user_text = "📷 [Instagram Photo]"
+        elif att_type == "video":
+            media_type = "video"
+            media_url = att_url
+            if not user_text:
+                user_text = "🎬 [Instagram Video]"
+        elif att_type == "audio":
+            media_type = "audio"
+            media_url = att_url
+            voice_enabled = os.getenv("ENABLE_VOICE_TRANSCRIPTION", "false").strip().lower() in {"1", "true", "yes"}
+            if not voice_enabled:
+                user_text = user_text or "🎤 [Voice Note — voice processing disabled]"
+                voice_disabled_reply = (
+                    "Voice notes are currently disabled. Please type your message as text so we can help you right away!"
+                )
+        elif att_type in ("file", "document"):
+            media_type = "document"
+            media_url = att_url
+            media_filename = "Instagram_Attachment"
+            if not user_text:
+                user_text = "📄 [Instagram File]"
+        else:
+            media_url = att_url or None
+            if not user_text:
+                user_text = f"📲 [Instagram {att_type.replace('_', ' ').title() or 'Attachment'}]"
+
+    if not user_text:
+        user_text = "[Instagram Message]"
+
+    sender_name = str(job.get("sender_name") or "").strip()
+    if not sender_name:
+        prof = db.get_customer_profile(ig_key, tenant_id=tid)
+        if prof and prof.get("contact_name"):
+            sender_name = str(prof["contact_name"]).strip()
+    if not sender_name and ig_token:
+        ig_prof = await asyncio.to_thread(fetch_instagram_user_profile, sender_id, ig_token)
+        uname = str(ig_prof.get("username") or "").strip()
+        full_n = str(ig_prof.get("name") or "").strip()
+        if full_n and uname:
+            sender_name = f"{full_n} (@{uname})"
+        elif uname:
+            sender_name = f"@{uname}"
+        elif full_n:
+            sender_name = full_n
+    if not sender_name:
+        sender_name = "Instagram User"
+
+    db.save_message(
+        phone_number=ig_key,
+        sender_name=sender_name,
+        message=user_text,
+        direction="inbound",
+        channel="instagram",
+        raw_payload={"entry_id": ig_account_id, "sender": {"id": sender_id}, "message": msg},
+        media_type=media_type,
+        media_url=media_url,
+        media_filename=media_filename,
+        tenant_id=tid,
+        wamid=incoming_mid,
+    )
+    if sender_name and sender_name.lower() not in {"instagram user", "customer", "user", "unknown"}:
+        db.upsert_customer_profile(
+            ig_key,
+            overwrite_existing=False,
+            tenant_id=tid,
+            contact_name=sender_name,
+            existing_ecosystem="Instagram",
+            data_source="instagram_dm",
+        )
+
+    bot_active = db.is_bot_enabled_for_contact(ig_key, tenant_id=tid)
+    if not bot_active:
+        return
+
+    set_typing_state(ig_key, True, tenant_id=tid)
+    try:
+        if voice_disabled_reply:
+            reply = voice_disabled_reply
+            latency_ms = 0.0
+            engine_used = "Text-Only Notice"
+        else:
+            try:
+                dynamic_dna.record_interaction(
+                    customer_id=f"{tid}:{ig_key}",
+                    action="received_message",
+                    target_id="instagram_dm",
+                    attributes={"snippet": user_text[:60]},
+                )
+            except Exception:
+                pass
+            reply, latency_ms, engine_used = await asyncio.to_thread(
+                get_ai_reply,
+                user_text,
+                ig_key,
+                tenant,
+                "instagram",
+                sender_name,
+                False,
+            )
+    finally:
+        set_typing_state(ig_key, False, tenant_id=tid)
+
+    if ig_token:
+        success, send_res = await asyncio.to_thread(
+            send_instagram_dm,
+            sender_id,
+            reply,
+            ig_token,
+            ig_account_id,
+        )
+    else:
+        success, send_res = False, {"error": "Instagram Access Token is not configured in Settings."}
+
+    db.save_message(
+        phone_number=ig_key,
+        sender_name="Support Agent (AI)",
+        message=reply,
+        direction="outbound",
+        channel="instagram",
+        status="sent" if success else "failed",
+        raw_payload={"instagram_api_response": send_res},
+        ai_model=engine_used,
+        latency_ms=latency_ms,
+        tenant_id=tid,
+        wamid=str((send_res or {}).get("message_id") or ""),
+    )
+
+
+async def _process_instagram_comment_job(job: dict):
+    """Background worker handler for incoming Instagram post comments."""
+    tid = str(job.get("tenant_id") or "default")
+    tenant = db.get_tenant(tid)
+    creds = _resolve_tenant_credentials(tenant)
+    comment_id = str(job.get("comment_id") or "").strip()
+    comment_text = str(job.get("text") or "").strip()
+    if not comment_id:
+        return
+
+    from_id = str(job.get("from_id") or "").strip()
+    from_username = str(job.get("from_username") or "").strip().lstrip("@")
+    ig_key = f"ig:{from_id}" if from_id else f"ig:comment_{comment_id}"
+    sender_name = f"@{from_username}" if from_username else "Instagram Commenter"
+    ig_token = creds.get("instagram_access_token", "")
+    ig_account_id = str(job.get("entry_id") or creds.get("instagram_account_id") or "me").strip() or "me"
+
+    db.save_message(
+        phone_number=ig_key,
+        sender_name=sender_name,
+        message=f"[IG Comment] {comment_text}" if comment_text else "[IG Comment]",
+        direction="inbound",
+        channel="instagram_comment",
+        raw_payload=job.get("raw") or {},
+        tenant_id=tid,
+        wamid=f"ig_cmt:{comment_id}",
+    )
+
+    bot_active = db.is_bot_enabled_for_contact(ig_key, tenant_id=tid)
+    if not (bot_active and comment_text and ig_token):
+        return
+
+    prompt_text = (
+        f"[Instagram Post Comment from {sender_name}] {comment_text}\n"
+        "Write a warm, helpful public reply in 1-2 short sentences (invite them to DM if they want details)."
+    )
+    set_typing_state(ig_key, True, tenant_id=tid)
+    try:
+        reply, latency_ms, engine_used = await asyncio.to_thread(
+            get_ai_reply,
+            prompt_text,
+            ig_key,
+            tenant,
+            "instagram_comment",
+            sender_name,
+            False,
+        )
+    finally:
+        set_typing_state(ig_key, False, tenant_id=tid)
+
+    success, c_res = await asyncio.to_thread(
+        reply_to_instagram_comment,
+        comment_id,
+        reply,
+        ig_token,
+        False,
+        ig_account_id,
+    )
+    db.save_message(
+        phone_number=ig_key,
+        sender_name="Support Agent (AI)",
+        message=reply,
+        direction="outbound",
+        channel="instagram_comment",
+        status="sent" if success else "failed",
+        raw_payload={"instagram_api_response": c_res},
+        ai_model=engine_used,
+        latency_ms=latency_ms,
+        tenant_id=tid,
+        wamid=str((c_res or {}).get("id") or ""),
+    )
+
+
 async def _process_meta_webhook_job(job: dict):
     """Background worker handler executed with exponential-backoff retries + DLQ."""
+    job_type = str(job.get("job_type") or "whatsapp").strip().lower()
+    if job_type == "instagram_dm":
+        await _process_instagram_dm_job(job)
+        return
+    if job_type == "instagram_comment":
+        await _process_instagram_comment_job(job)
+        return
+
     tid = str(job.get("tenant_id") or "default")
     tenant = db.get_tenant(tid)
     creds = _resolve_tenant_credentials(tenant)
@@ -975,6 +1250,375 @@ async def handle_tenant_meta_webhook(tenant_id: str, request: Request):
     return await _handle_meta_webhook_impl(request, tenant_id)
 
 
+# ====================================================================
+# 1B. INSTAGRAM BUSINESS API (OAUTH CALLBACK & WEBHOOKS)
+# ====================================================================
+
+def _build_external_base_url(request: Request) -> str:
+    """Resolve public https base URL respecting APP_URL or X-Forwarded-Proto on Render."""
+    app_url = get_env_var("APP_URL")
+    if app_url:
+        return app_url.rstrip("/")
+    base = str(request.base_url).rstrip("/")
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if fwd_proto == "https" and base.startswith("http://"):
+        base = "https://" + base[len("http://"):]
+    return base
+
+
+async def _instagram_oauth_callback_impl(
+    request: Request,
+    tenant_id: str = "",
+    code: str = None,
+    state: str = None,
+    error: str = None,
+    error_description: str = None,
+):
+    raw_state = str(state or "").strip()
+    tid = str(tenant_id or "").strip()
+    if not tid and raw_state and re.match(r"^[a-zA-Z0-9_-]{1,64}$", raw_state):
+        tid = raw_state
+    tid = tid or "default"
+
+    if error:
+        err_title = html.escape(str(error))
+        err_desc = html.escape(str(error_description or "Authorization was denied or cancelled."))
+        return HTMLResponse(
+            f"<html><body style='font-family:sans-serif;max-width:560px;margin:60px auto;padding:24px;'>"
+            f"<h2 style='color:#be123c;'>Instagram Login Failed</h2>"
+            f"<p><strong>{err_title}:</strong> {err_desc}</p>"
+            f"<p><a href='/dashboard'>Return to Dashboard</a></p></body></html>",
+            status_code=400,
+        )
+
+    if not code:
+        cb_path = f"/api/instagram/auth/callback/{tenant_id.strip()}" if tenant_id.strip() else "/api/instagram/auth/callback"
+        cb_url = f"{_build_external_base_url(request)}{cb_path}"
+        return HTMLResponse(
+            f"<html><body style='font-family:sans-serif;max-width:580px;margin:60px auto;padding:24px;'>"
+            f"<h2 style='color:#0f172a;'>Instagram OAuth Redirect URL Ready</h2>"
+            f"<p>Register this exact Redirect URL inside <strong>Meta App &rarr; Instagram API &rarr; Step 1 (Redirect URL)</strong>:</p>"
+            f"<code style='display:block;padding:12px;background:#f1f5f9;border-radius:8px;'>{html.escape(cb_url)}</code>"
+            f"<p style='margin-top:16px;'><a href='/dashboard'>Back to Growhaz Dashboard</a></p></body></html>",
+            status_code=200,
+        )
+
+    tenant = db.get_tenant(tid)
+    creds = _resolve_tenant_credentials(tenant)
+    cb_path = f"/api/instagram/auth/callback/{tenant_id.strip()}" if tenant_id.strip() else "/api/instagram/auth/callback"
+    redirect_uri = f"{_build_external_base_url(request)}{cb_path}"
+
+    ok, res = await asyncio.to_thread(
+        exchange_instagram_oauth_code,
+        code,
+        redirect_uri,
+        creds.get("instagram_app_id", ""),
+        creds.get("instagram_app_secret", ""),
+    )
+    if not ok:
+        err_msg = html.escape(str((res or {}).get("error") or "Token exchange failed."))
+        return HTMLResponse(
+            f"<html><body style='font-family:sans-serif;max-width:580px;margin:60px auto;padding:24px;'>"
+            f"<h2 style='color:#be123c;'>Could Not Complete Instagram Token Exchange</h2>"
+            f"<p>{err_msg}</p>"
+            f"<p>Verify your <strong>Instagram App ID</strong> &amp; <strong>Instagram App Secret</strong> in Settings and ensure Redirect URL matches <code>{html.escape(redirect_uri)}</code>.</p>"
+            f"<p><a href='/dashboard'>Return to Dashboard</a></p></body></html>",
+            status_code=400,
+        )
+
+    updates = {"instagram_access_token": res.get("access_token", "")}
+    if res.get("ig_account_id"):
+        updates["instagram_account_id"] = res["ig_account_id"]
+    if res.get("username"):
+        updates["instagram_username"] = res["username"]
+    db.update_tenant_settings(tid, **updates)
+
+    if tid == "default":
+        for k, env_k in [
+            ("instagram_access_token", "INSTAGRAM_ACCESS_TOKEN"),
+            ("instagram_account_id", "INSTAGRAM_ACCOUNT_ID"),
+            ("instagram_username", "INSTAGRAM_USERNAME"),
+        ]:
+            val = updates.get(k, "")
+            if val:
+                os.environ[env_k] = val
+                try:
+                    set_key(ENV_PATH, env_k, val)
+                except Exception:
+                    pass
+
+    uname = html.escape(res.get("username") or "Instagram Business")
+    acc_id = html.escape(res.get("ig_account_id") or "")
+    return HTMLResponse(
+        f"<html><body style='font-family:sans-serif;max-width:560px;margin:60px auto;padding:24px;text-align:center;'>"
+        f"<h2 style='color:#059669;'>Instagram Connected Successfully!</h2>"
+        f"<p>Connected account: <strong>@{uname}</strong>"
+        + (f" (ID: <code>{acc_id}</code>)" if acc_id else "")
+        + "</p><p>Long-lived token saved to your workspace. You can now receive &amp; auto-reply to Instagram DMs and Comments.</p>"
+        f"<p style='margin-top:24px;'><a href='/dashboard' style='background:#059669;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:bold;'>Go to Dashboard</a></p>"
+        f"</body></html>",
+        status_code=200,
+    )
+
+
+async def _verify_instagram_webhook_impl(
+    tenant_id: str,
+    hub_mode: str,
+    hub_verify_token: str,
+    hub_challenge: str,
+):
+    received_token = (hub_verify_token or "").strip().strip('"').strip("'")
+    tenant = db.find_tenant_for_instagram_webhook(tenant_id=tenant_id, verify_token=received_token)
+    tid = tenant.get("tenant_id", "default")
+
+    candidates = []
+    for tok in (
+        tenant.get("instagram_verify_token"),
+        tenant.get("whatsapp_verify_token"),
+        get_env_var("INSTAGRAM_VERIFY_TOKEN", "") if tid == "default" else "",
+        get_env_var("WHATSAPP_VERIFY_TOKEN", "") if tid == "default" else "",
+    ):
+        clean_tok = str(tok or "").strip()
+        if clean_tok and clean_tok not in candidates:
+            candidates.append(clean_tok)
+
+    is_valid = bool(
+        received_token
+        and any(webhook_runtime.hmac.compare_digest(received_token, expected) for expected in candidates)
+    )
+    db.save_webhook_log(
+        endpoint=f"/api/instagram/webhook/{tid}" if tenant_id else "/api/instagram/webhook",
+        method="GET",
+        payload={"hub.mode": hub_mode, "hub.verify_token": "***", "hub.challenge": hub_challenge},
+        status_code=200 if (hub_mode == "subscribe" and is_valid) else 403,
+        tenant_id=tid,
+    )
+    if hub_mode == "subscribe" and is_valid:
+        return PlainTextResponse(content=str(hub_challenge), status_code=200)
+    return PlainTextResponse(content="Forbidden: Instagram webhook verification token mismatch", status_code=403)
+
+
+async def _handle_instagram_webhook_impl(request: Request, explicit_tenant_id: str = ""):
+    ip_ok, retry_after = webhook_runtime.rate_limiter.allow(
+        f"wh_ig_ip:{_client_ip(request)}", max_calls=120, window_sec=60
+    )
+    if not ip_ok:
+        return JSONResponse({"error": f"Rate limit exceeded. Retry in {retry_after}s."}, status_code=429)
+
+    raw_body = await request.body()
+    try:
+        body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except Exception as e:
+        db.save_webhook_log(
+            endpoint="/api/instagram/webhook",
+            method="POST",
+            payload=str(e),
+            status_code=400,
+            tenant_id=explicit_tenant_id or "default",
+        )
+        return JSONResponse({"status": "invalid json"}, status_code=400)
+
+    entries = body.get("entry", []) or []
+    first_ig_id = ""
+    try:
+        if entries and isinstance(entries[0], dict):
+            first_ig_id = str(entries[0].get("id") or "").strip()
+    except Exception:
+        first_ig_id = ""
+
+    pre_tenant = db.find_tenant_for_instagram_webhook(
+        tenant_id=explicit_tenant_id,
+        ig_account_id=first_ig_id,
+    )
+    pre_tid = pre_tenant.get("tenant_id", "default")
+    pre_creds = _resolve_tenant_credentials(pre_tenant)
+    sig_required = os.getenv("WEBHOOK_SIGNATURE_REQUIRED", "false").strip().lower() in {"1", "true", "yes"}
+
+    candidate_secrets = []
+    for sec in (pre_creds.get("instagram_app_secret"), pre_creds.get("meta_app_secret")):
+        clean_sec = str(sec or "").strip()
+        if clean_sec and clean_sec not in candidate_secrets:
+            candidate_secrets.append(clean_sec)
+
+    if candidate_secrets or sig_required:
+        sig_hdr = request.headers.get("X-Hub-Signature-256", "")
+        if sig_required and not candidate_secrets:
+            return JSONResponse({"error": "Webhook signature verification required but App Secret is not configured."}, status_code=403)
+        sig_verified = False
+        last_reason = "Invalid signature"
+        for sec in candidate_secrets:
+            ok_sig, reason = webhook_runtime.verify_meta_signature(raw_body, sig_hdr, sec)
+            if ok_sig:
+                sig_verified = True
+                break
+            last_reason = reason
+        if not sig_verified:
+            db.save_security_event(pre_tid, "instagram_webhook", f"Rejected IG webhook POST: {last_reason}", "X-Hub-Signature-256", last_reason, True)
+            db.log_action_audit(pre_tid, _client_ip(request), "ig_webhook_signature_check", "rejected", "high", "", {"reason": last_reason})
+            return JSONResponse({"error": last_reason}, status_code=403)
+
+    webhook_runtime.webhook_queue.set_handler(_process_meta_webhook_job)
+    try:
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            entry_id = str(entry.get("id") or "").strip()
+            tenant = db.find_tenant_for_instagram_webhook(
+                tenant_id=explicit_tenant_id,
+                ig_account_id=entry_id,
+            )
+            tid = tenant.get("tenant_id", "default")
+            creds = _resolve_tenant_credentials(tenant)
+
+            db.save_webhook_log(
+                endpoint=f"/api/instagram/webhook/{tid}" if explicit_tenant_id else "/api/instagram/webhook",
+                method="POST",
+                payload=body,
+                status_code=200,
+                tenant_id=tid,
+            )
+
+            self_ids = {s for s in (entry_id, str(creds.get("instagram_account_id") or "").strip()) if s}
+            self_username = str(creds.get("instagram_username") or "").strip().lower().lstrip("@")
+
+            # Normalize messaging events + changes[field=messages] (used by Meta dashboard Test events)
+            dm_events = list(entry.get("messaging") or [])
+            for ch in (entry.get("changes") or []):
+                if isinstance(ch, dict) and str(ch.get("field") or "").lower() == "messages":
+                    val = ch.get("value")
+                    if isinstance(val, dict):
+                        dm_events.append(val)
+
+            for m_ev in dm_events:
+                if not isinstance(m_ev, dict):
+                    continue
+                msg_obj = m_ev.get("message")
+                if not isinstance(msg_obj, dict) or not msg_obj:
+                    continue
+                if msg_obj.get("is_echo"):
+                    continue
+                sender_id = str((m_ev.get("sender") or {}).get("id") or "").strip()
+                if not sender_id or sender_id in self_ids:
+                    continue
+
+                mid = str(msg_obj.get("mid") or hashlib.sha256(json.dumps(m_ev, sort_keys=True).encode()).hexdigest()[:24])
+                ig_key = f"ig:{sender_id}"
+                if not db.claim_webhook_event(tid, mid, ig_key):
+                    logger.info(f"[IG Webhook Dedup] Skipping duplicate DM event {mid} for tenant={tid}")
+                    continue
+
+                s_ok, _ = webhook_runtime.rate_limiter.allow(
+                    f"wh_ig_sender:{tid}:{sender_id}", max_calls=30, window_sec=60
+                )
+                if not s_ok:
+                    db.log_action_audit(tid, ig_key, "ig_webhook_sender_rate_limit", "throttled", "medium", ig_key, {"event_id": mid})
+                    continue
+
+                await webhook_runtime.webhook_queue.enqueue({
+                    "job_type": "instagram_dm",
+                    "tenant_id": tid,
+                    "entry_id": entry_id,
+                    "sender_id": sender_id,
+                    "event_id": mid,
+                    "phone_number": ig_key,
+                    "msg": msg_obj,
+                })
+
+            # Handle Instagram post comments (changes[field=comments])
+            for ch in (entry.get("changes") or []):
+                if not isinstance(ch, dict) or str(ch.get("field") or "").lower() != "comments":
+                    continue
+                val = ch.get("value") or {}
+                if not isinstance(val, dict):
+                    continue
+                comment_id = str(val.get("id") or "").strip()
+                from_obj = val.get("from") or {}
+                from_id = str(from_obj.get("id") or "").strip()
+                from_username = str(from_obj.get("username") or "").strip()
+                if not comment_id:
+                    continue
+                if (from_id and from_id in self_ids) or (self_username and from_username.lower().lstrip("@") == self_username):
+                    continue
+
+                event_id = f"ig_cmt:{comment_id}"
+                contact_ref = f"ig:{from_id or comment_id}"
+                if not db.claim_webhook_event(tid, event_id, contact_ref):
+                    continue
+
+                await webhook_runtime.webhook_queue.enqueue({
+                    "job_type": "instagram_comment",
+                    "tenant_id": tid,
+                    "entry_id": entry_id,
+                    "comment_id": comment_id,
+                    "from_id": from_id,
+                    "from_username": from_username,
+                    "text": str(val.get("text") or "").strip(),
+                    "event_id": event_id,
+                    "phone_number": contact_ref,
+                    "raw": ch,
+                })
+    except Exception as err:
+        logger.error(f"Error handling Instagram webhook: {err}")
+
+    return JSONResponse({"status": "success"}, status_code=200)
+
+
+@app.get("/api/instagram/auth/callback")
+async def instagram_oauth_callback(
+    request: Request,
+    code: str = Query(None),
+    state: str = Query(None),
+    error: str = Query(None),
+    error_description: str = Query(None),
+):
+    return await _instagram_oauth_callback_impl(request, "", code, state, error, error_description)
+
+
+@app.get("/api/instagram/auth/callback/{tenant_id}")
+async def tenant_instagram_oauth_callback(
+    tenant_id: str,
+    request: Request,
+    code: str = Query(None),
+    state: str = Query(None),
+    error: str = Query(None),
+    error_description: str = Query(None),
+):
+    return await _instagram_oauth_callback_impl(request, tenant_id, code, state, error, error_description)
+
+
+@app.get("/api/instagram/webhook")
+@app.get("/instagram/webhook")
+async def verify_instagram_webhook(
+    hub_mode: str = Query(None, alias="hub.mode"),
+    hub_verify_token: str = Query(None, alias="hub.verify_token"),
+    hub_challenge: str = Query(None, alias="hub.challenge"),
+):
+    return await _verify_instagram_webhook_impl("", hub_mode, hub_verify_token, hub_challenge)
+
+
+@app.get("/api/instagram/webhook/{tenant_id}")
+@app.get("/instagram/webhook/{tenant_id}")
+async def verify_tenant_instagram_webhook(
+    tenant_id: str,
+    hub_mode: str = Query(None, alias="hub.mode"),
+    hub_verify_token: str = Query(None, alias="hub.verify_token"),
+    hub_challenge: str = Query(None, alias="hub.challenge"),
+):
+    return await _verify_instagram_webhook_impl(tenant_id, hub_mode, hub_verify_token, hub_challenge)
+
+
+@app.post("/api/instagram/webhook")
+@app.post("/instagram/webhook")
+async def handle_instagram_webhook(request: Request):
+    return await _handle_instagram_webhook_impl(request, "")
+
+
+@app.post("/api/instagram/webhook/{tenant_id}")
+@app.post("/instagram/webhook/{tenant_id}")
+async def handle_tenant_instagram_webhook(tenant_id: str, request: Request):
+    return await _handle_instagram_webhook_impl(request, tenant_id)
+
+
 @app.post("/api/twilio")
 async def handle_twilio_webhook(From: str = Form(None), Body: str = Form(None), ProfileName: str = Form("Customer")):
     user_text = (Body or "").strip()
@@ -1046,6 +1690,7 @@ async def get_dashboard_stats(request: Request):
     stats["ai_services_ready"] = bool(sarvam_ok or deepseek_ok or groq_ok)
     stats["active_ai_engine"] = active_engine
     stats["meta_configured"] = bool(creds["whatsapp_token"] and creds["whatsapp_phone_number_id"])
+    stats["instagram_configured"] = bool(creds["instagram_access_token"])
     stats["openrouter_guard_configured"] = bool(creds["openrouter_api_key"])
     stats["openrouter_guard_model"] = creds["openrouter_guard_model"]
     stats["neo4j"] = neo4j_store.get_status(tenant_id=tid)
@@ -1523,7 +2168,11 @@ async def send_dashboard_reply(request: Request):
     if not phone or not msg_input:
         return JSONResponse({"error": "Phone number and message text are required."}, status_code=400)
 
-    is_demo_channel = not (send_via_meta and creds["whatsapp_token"] and creds["whatsapp_phone_number_id"])
+    is_instagram = phone.lower().startswith("ig:")
+    if is_instagram:
+        is_demo_channel = not (send_via_meta and creds.get("instagram_access_token"))
+    else:
+        is_demo_channel = not (send_via_meta and creds["whatsapp_token"] and creds["whatsapp_phone_number_id"])
     bill = await asyncio.to_thread(
         auth_billing.charge_and_open_window,
         tenant,
@@ -1603,22 +2252,34 @@ async def send_dashboard_reply(request: Request):
     status = "sent"
     meta_payload = {}
     if send_via_meta:
-        success, meta_res = await asyncio.to_thread(
-            send_meta_whatsapp_message,
-            phone,
-            reply_body,
-            creds["whatsapp_phone_number_id"],
-            creds["whatsapp_token"],
-        )
-        status = "sent" if success else "failed"
-        meta_payload = {"meta_api_response": meta_res}
+        if is_instagram:
+            success, ig_res = await asyncio.to_thread(
+                send_instagram_dm,
+                phone,
+                reply_body,
+                creds.get("instagram_access_token", ""),
+                creds.get("instagram_account_id", "") or "me",
+            )
+            status = "sent" if success else "failed"
+            meta_payload = {"instagram_api_response": ig_res}
+        else:
+            success, meta_res = await asyncio.to_thread(
+                send_meta_whatsapp_message,
+                phone,
+                reply_body,
+                creds["whatsapp_phone_number_id"],
+                creds["whatsapp_token"],
+            )
+            status = "sent" if success else "failed"
+            meta_payload = {"meta_api_response": meta_res}
 
+    out_channel = "instagram" if is_instagram else ("manual_admin" if role != "ai" else "meta_whatsapp")
     msg_id = db.save_message(
         phone_number=phone,
         sender_name=sender_name,
         message=reply_body,
         direction="outbound",
-        channel="manual_admin" if role != "ai" else "meta_whatsapp",
+        channel=out_channel,
         status=status,
         raw_payload=meta_payload,
         ai_model=engine_used,
@@ -1999,6 +2660,8 @@ async def get_settings(request: Request):
     own_wa = (tenant.get("whatsapp_token") or "").strip()
     own_or = (tenant.get("openrouter_api_key") or "").strip()
     own_app_sec = (tenant.get("meta_app_secret") or "").strip()
+    own_ig_tok = (tenant.get("instagram_access_token") or "").strip()
+    own_ig_sec = (tenant.get("instagram_app_secret") or "").strip()
 
     if is_admin:
         own_sarvam = own_sarvam or get_env_var("SARVAM_API_KEY")
@@ -2007,9 +2670,13 @@ async def get_settings(request: Request):
         own_wa = own_wa or get_env_var("WHATSAPP_TOKEN")
         own_or = own_or or get_env_var("OPENROUTER_API_KEY")
         own_app_sec = own_app_sec or get_env_var("META_APP_SECRET")
+        own_ig_tok = own_ig_tok or get_env_var("INSTAGRAM_ACCESS_TOKEN")
+        own_ig_sec = own_ig_sec or get_env_var("INSTAGRAM_APP_SECRET")
 
-    base_url = (get_env_var("APP_URL") or str(request.base_url)).rstrip("/")
+    base_url = _build_external_base_url(request)
     webhook_url = f"{base_url}/api/webhook" if tid == "default" else f"{base_url}/api/webhook/{tid}"
+    ig_webhook_url = f"{base_url}/api/instagram/webhook" if tid == "default" else f"{base_url}/api/instagram/webhook/{tid}"
+    ig_redirect_url = f"{base_url}/api/instagram/auth/callback" if tid == "default" else f"{base_url}/api/instagram/auth/callback/{tid}"
 
     return JSONResponse({
         "tenant_id": tid,
@@ -2018,6 +2685,16 @@ async def get_settings(request: Request):
         "custom_system_prompt": tenant.get("custom_system_prompt") or "",
         "billing_mode": tenant.get("billing_mode") or "managed_meta",
         "webhook_url": webhook_url,
+        "instagram_webhook_url": ig_webhook_url,
+        "instagram_redirect_url": ig_redirect_url,
+        "instagram_access_token_set": bool(own_ig_tok),
+        "instagram_access_token_masked": _mask(own_ig_tok),
+        "instagram_account_id": (tenant.get("instagram_account_id") or (get_env_var("INSTAGRAM_ACCOUNT_ID") if is_admin else "")),
+        "instagram_username": (tenant.get("instagram_username") or (get_env_var("INSTAGRAM_USERNAME") if is_admin else "")),
+        "instagram_app_id": (tenant.get("instagram_app_id") or get_env_var("INSTAGRAM_APP_ID", "")),
+        "instagram_app_secret_set": bool(own_ig_sec),
+        "instagram_app_secret_masked": _mask(own_ig_sec),
+        "instagram_verify_token": (tenant.get("instagram_verify_token") or (get_env_var("INSTAGRAM_VERIFY_TOKEN") if is_admin else "") or (tenant.get("whatsapp_verify_token") or get_env_var("WHATSAPP_VERIFY_TOKEN", ""))),
         "sarvam_api_key_set": bool(own_sarvam and not own_sarvam.startswith(("sk_your", "sarvam_your"))),
         "sarvam_api_key_masked": _mask(own_sarvam),
         "sarvam_model": tenant.get("sarvam_model") or get_env_var("SARVAM_MODEL", "sarvam-105b"),
@@ -2049,7 +2726,12 @@ async def save_settings(request: Request):
     data = await request.json()
 
     updates = {}
-    for key in ("business_name", "custom_system_prompt", "sarvam_model", "default_ai_provider", "deepseek_model", "groq_model", "whatsapp_phone_number_id", "whatsapp_verify_token", "whatsapp_waba_id", "billing_mode"):
+    for key in (
+        "business_name", "custom_system_prompt", "sarvam_model", "default_ai_provider",
+        "deepseek_model", "groq_model", "whatsapp_phone_number_id", "whatsapp_verify_token",
+        "whatsapp_waba_id", "billing_mode",
+        "instagram_account_id", "instagram_username", "instagram_app_id", "instagram_verify_token",
+    ):
         if key in data and data.get(key) is not None:
             updates[key] = str(data.get(key)).strip()
 
@@ -2059,6 +2741,8 @@ async def save_settings(request: Request):
         ("groq_api_key", "GROQ_API_KEY"),
         ("whatsapp_token", "WHATSAPP_TOKEN"),
         ("meta_app_secret", "META_APP_SECRET"),
+        ("instagram_access_token", "INSTAGRAM_ACCESS_TOKEN"),
+        ("instagram_app_secret", "INSTAGRAM_APP_SECRET"),
         ("openrouter_api_key", "OPENROUTER_API_KEY"),
     ]:
         val = (data.get(secret_key) or "").strip()
@@ -2082,6 +2766,10 @@ async def save_settings(request: Request):
             ("whatsapp_phone_number_id", "WHATSAPP_PHONE_NUMBER_ID"),
             ("whatsapp_verify_token", "WHATSAPP_VERIFY_TOKEN"),
             ("whatsapp_waba_id", "WHATSAPP_WABA_ID"),
+            ("instagram_account_id", "INSTAGRAM_ACCOUNT_ID"),
+            ("instagram_username", "INSTAGRAM_USERNAME"),
+            ("instagram_app_id", "INSTAGRAM_APP_ID"),
+            ("instagram_verify_token", "INSTAGRAM_VERIFY_TOKEN"),
             ("openrouter_guard_model", "OPENROUTER_GUARD_MODEL"),
         ]:
             val = (data.get(norm_k) or "").strip()
