@@ -734,15 +734,42 @@
         </div>
 
         <!-- ================= TAB 4: TEMPLATES ================= -->
-        <div id="view-templates" class="hidden bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-5 md:p-6 shadow-sm flex flex-col space-y-4 flex-1 min-h-0 overflow-y-auto">
-            <div class="flex flex-wrap items-center justify-between gap-3 pb-3.5 sm:pb-4 border-b border-slate-200 flex-shrink-0">
+        <div id="view-templates" class="hidden bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-5 md:p-6 shadow-sm flex flex-col space-y-5 flex-1 min-h-0 overflow-y-auto">
+            <!-- Section A: Meta Official Approved Templates -->
+            <div class="p-3.5 sm:p-4 bg-emerald-50/50 border border-emerald-200 rounded-2xl space-y-3 flex-shrink-0">
+                <div class="flex flex-wrap items-center justify-between gap-2.5">
+                    <div class="min-w-0">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <h2 class="text-sm sm:text-base font-extrabold text-emerald-950 flex items-center space-x-2">
+                                <i class="fab fa-meta text-emerald-600 flex-shrink-0"></i>
+                                <span>Meta Official Templates</span>
+                            </h2>
+                            <span id="meta-templates-count-badge" class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200">0 Meta</span>
+                        </div>
+                        <p class="text-[11px] sm:text-xs text-slate-600 mt-0.5">Approved templates created directly in Meta Cloud API — deliver reliably even <strong>outside the 24-hour customer window</strong>.</p>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" onclick="fetchMetaTemplates(true)" class="px-3 py-1.5 text-xs font-bold rounded-xl bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 flex items-center space-x-1.5 transition">
+                            <i class="fas fa-rotate"></i><span>Sync from Meta</span>
+                        </button>
+                        <button type="button" onclick="openCreateTemplateModal(true)" class="px-3.5 py-1.5 text-xs font-bold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center space-x-1.5 shadow-sm transition">
+                            <i class="fas fa-plus"></i><span>Submit Meta Template</span>
+                        </button>
+                    </div>
+                </div>
+                <div id="meta-templates-status-banner" class="hidden p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2"></div>
+                <div id="meta-templates-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-3.5"></div>
+            </div>
+
+            <!-- Section B: Local Quick-Reply Templates -->
+            <div class="flex flex-wrap items-center justify-between gap-3 pb-3 sm:pb-3.5 border-b border-slate-200 flex-shrink-0">
                 <div class="min-w-0">
                     <h2 class="text-base font-extrabold text-slate-900 flex items-center space-x-2">
-                        <i class="fas fa-layer-group text-blue-600 flex-shrink-0"></i><span>Growhaz Message Templates</span>
+                        <i class="fas fa-layer-group text-blue-600 flex-shrink-0"></i><span>Local Quick-Reply Templates (Free inside 24h window)</span>
                     </h2>
                     <p class="text-xs text-slate-500 mt-0.5">Reusable response templates with dynamic variables: <code class="text-emerald-600 font-mono">{{name}}</code>, <code class="text-emerald-600 font-mono">{{phone}}</code>, <code class="text-emerald-600 font-mono">{{service}}</code></p>
                 </div>
-                <button onclick="openCreateTemplateModal()" class="px-4 py-2 text-xs font-bold rounded-xl bg-blue-600 hover:bg-blue-700 text-white flex items-center space-x-1.5 shadow-sm transition flex-shrink-0">
+                <button onclick="openCreateTemplateModal(false)" class="px-4 py-2 text-xs font-bold rounded-xl bg-blue-600 hover:bg-blue-700 text-white flex items-center space-x-1.5 shadow-sm transition flex-shrink-0">
                     <i class="fas fa-plus"></i><span>Create Template</span>
                 </button>
             </div>
@@ -1088,16 +1115,31 @@
                                 <i class="fas fa-comment-dots text-indigo-600"></i>
                                 <span>Broadcast Message</span>
                             </label>
-                            <!-- Quick Template Selector -->
+                            <!-- Quick Local Template Selector -->
                             <div class="flex items-center space-x-1.5 w-full sm:w-auto">
-                                <span class="text-[11px] text-slate-400 font-semibold flex-shrink-0">Template:</span>
+                                <span class="text-[11px] text-slate-400 font-semibold flex-shrink-0">Local:</span>
                                 <select id="broadcast-template-select" onchange="insertBroadcastTemplate()" class="flex-1 sm:flex-none max-w-full min-w-0 text-xs bg-white border border-slate-300 rounded-lg px-2 py-1 font-semibold text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-500">
-                                    <option value="">-- Choose Template --</option>
+                                    <option value="">-- Choose Local Template --</option>
                                 </select>
                             </div>
                         </div>
 
-                        <textarea id="broadcast-message-input" rows="5" placeholder="Type your broadcast message here...&#10;&#10;Tip: To keep it natural, avoid spamming links on every turn! Send website links only when users ask." class="w-full text-xs p-3 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white resize-y"></textarea>
+                        <!-- Official Meta Approved Template Selector (Out-of-24h delivery) -->
+                        <div class="p-2.5 bg-emerald-50/70 border border-emerald-200 rounded-xl space-y-2">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <label for="broadcast-meta-template-select" class="text-[11px] font-extrabold text-emerald-900 flex items-center gap-1.5">
+                                    <i class="fab fa-meta text-emerald-600"></i>
+                                    <span>Official Meta Approved Template (Delivers Outside 24h Window)</span>
+                                </label>
+                                <button type="button" onclick="fetchMetaTemplates(true)" class="text-[10px] font-bold text-emerald-700 hover:underline">Sync</button>
+                            </div>
+                            <select id="broadcast-meta-template-select" onchange="onBroadcastMetaTemplateChange()" class="w-full text-xs bg-white border border-emerald-200 rounded-lg px-2.5 py-1.5 font-semibold text-slate-700 focus:outline-none focus:ring-1 focus:ring-emerald-500">
+                                <option value="">-- Optional: Send Standard Text (Requires Active 24h Window) --</option>
+                            </select>
+                            <div id="broadcast-meta-params-box" class="hidden space-y-1.5 pt-1"></div>
+                        </div>
+
+                        <textarea id="broadcast-message-input" rows="5" placeholder="Type your broadcast message here...&#10;&#10;Tip: To message cold leads whose 24h window expired, choose an Official Meta Approved Template above." class="w-full text-xs p-3 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white resize-y"></textarea>
 
                         <!-- Controls & Options -->
                         <div class="space-y-3 pt-1 text-xs">
@@ -1197,7 +1239,7 @@
                 <div class="flex items-center space-x-2.5 min-w-0">
                     <div class="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center text-base flex-shrink-0"><i class="fas fa-paperclip"></i></div>
                     <div class="min-w-0">
-                        <h3 class="font-extrabold text-slate-900 text-base truncate">Send Photo or Document</h3>
+                        <h3 class="font-extrabold text-slate-900 text-base truncate">Send Photo, Document or Video</h3>
                         <p class="text-[11px] text-slate-400">Attach and send directly to customer's WhatsApp</p>
                     </div>
                 </div>
@@ -1206,27 +1248,35 @@
             <form id="media-upload-form" onsubmit="submitMediaUpload(event)" class="space-y-4 mt-4 text-xs">
                 <div>
                     <label class="block text-slate-700 font-bold mb-1.5">Attachment Type</label>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <label class="flex items-center space-x-2.5 p-3 rounded-xl border border-slate-200 cursor-pointer hover:border-emerald-500 transition has-[:checked]:border-emerald-600 has-[:checked]:bg-emerald-50/60">
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <label class="flex items-center space-x-2 p-2.5 rounded-xl border border-slate-200 cursor-pointer hover:border-emerald-500 transition has-[:checked]:border-emerald-600 has-[:checked]:bg-emerald-50/60">
                             <input type="radio" name="modal_media_type" value="image" checked onchange="updateMediaFileInput()" class="text-emerald-600 focus:ring-0">
                             <div>
-                                <span class="font-bold text-slate-800 block text-xs"><i class="fas fa-image text-emerald-600 mr-1"></i> Photo / Image</span>
+                                <span class="font-bold text-slate-800 block text-xs"><i class="fas fa-image text-emerald-600 mr-1"></i>Photo</span>
                                 <span class="text-[10px] text-slate-400">JPG, PNG, WEBP</span>
                             </div>
                         </label>
-                        <label class="flex items-center space-x-2.5 p-3 rounded-xl border border-slate-200 cursor-pointer hover:border-emerald-500 transition has-[:checked]:border-emerald-600 has-[:checked]:bg-emerald-50/60">
+                        <label class="flex items-center space-x-2 p-2.5 rounded-xl border border-slate-200 cursor-pointer hover:border-emerald-500 transition has-[:checked]:border-emerald-600 has-[:checked]:bg-emerald-50/60">
                             <input type="radio" name="modal_media_type" value="document" onchange="updateMediaFileInput()" class="text-emerald-600 focus:ring-0">
                             <div>
-                                <span class="font-bold text-slate-800 block text-xs"><i class="fas fa-file-pdf text-red-500 mr-1"></i> Document</span>
-                                <span class="text-[10px] text-slate-400">PDF, DOCX, TXT</span>
+                                <span class="font-bold text-slate-800 block text-xs"><i class="fas fa-file-pdf text-red-500 mr-1"></i>Doc</span>
+                                <span class="text-[10px] text-slate-400">PDF, DOCX, XLSX, CSV</span>
+                            </div>
+                        </label>
+                        <label class="flex items-center space-x-2 p-2.5 rounded-xl border border-slate-200 cursor-pointer hover:border-emerald-500 transition has-[:checked]:border-emerald-600 has-[:checked]:bg-emerald-50/60">
+                            <input type="radio" name="modal_media_type" value="video" onchange="updateMediaFileInput()" class="text-emerald-600 focus:ring-0">
+                            <div>
+                                <span class="font-bold text-slate-800 block text-xs"><i class="fas fa-film text-indigo-500 mr-1"></i>Video</span>
+                                <span class="text-[10px] text-slate-400">MP4, 3GP</span>
                             </div>
                         </label>
                     </div>
                 </div>
                 <div>
                     <label class="block text-slate-700 font-bold mb-1">Choose File</label>
-                    <input type="file" id="media-file-input" accept="image/jpeg,image/png,image/webp" required
+                    <input type="file" id="media-file-input" accept="image/jpeg,image/png,image/webp" required onchange="previewSelectedUploadFile()"
                            class="block w-full text-xs text-slate-600 file:mr-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-emerald-50 file:text-emerald-700 hover:file:bg-emerald-100 border border-slate-200 rounded-xl p-1 bg-slate-50 cursor-pointer" />
+                    <div id="media-pre-preview" class="hidden mt-2.5 p-2.5 bg-slate-50 border border-slate-200 rounded-xl"></div>
                 </div>
                 <div>
                     <label class="block text-slate-700 font-bold mb-1">Caption / Message (Optional)</label>
@@ -1238,6 +1288,15 @@
                         <input type="checkbox" id="media-send-meta" checked class="rounded text-emerald-600 focus:ring-0">
                         <span class="text-emerald-700"><i class="fab fa-whatsapp mr-1"></i> Send to WhatsApp Customer</span>
                     </label>
+                </div>
+                <div id="media-upload-progress" class="hidden p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl space-y-1.5">
+                    <div class="flex items-center justify-between text-[11px] font-bold text-emerald-900">
+                        <span>Uploading attachment...</span>
+                        <span id="media-progress-text" class="font-mono">0%</span>
+                    </div>
+                    <div class="w-full bg-emerald-200 rounded-full h-1.5 overflow-hidden">
+                        <div id="media-progress-bar" class="bg-emerald-600 h-full w-0 transition-all duration-150"></div>
+                    </div>
                 </div>
                 <div class="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 pt-3.5 border-t border-slate-100">
                     <button type="button" onclick="closeMediaModal()" class="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold">Cancel</button>
@@ -1371,16 +1430,16 @@
             <form onsubmit="handleCreateTemplateSubmit(event)" class="space-y-4 mt-4 text-xs">
                 <div>
                     <label class="block text-slate-700 font-bold mb-1">Template Title</label>
-                    <input type="text" id="tpl-title" placeholder="e.g. 📦 Shipping Dispatched" required class="w-full bg-slate-50 text-slate-900 px-3.5 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-blue-500"/>
+                    <input type="text" id="tpl-title" oninput="updateMetaTemplateNamePreview()" placeholder="e.g. 📦 Shipping Dispatched" required class="w-full bg-slate-50 text-slate-900 px-3.5 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-blue-500"/>
                 </div>
                 <div>
                     <label class="block text-slate-700 font-bold mb-1">Category</label>
                     <select id="tpl-category" class="w-full bg-slate-50 text-slate-900 px-3.5 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-blue-500">
                         <option value="General">General</option>
-                        <option value="Bookings">Bookings & Appointments</option>
-                        <option value="Orders">Orders & Tasks</option>
-                        <option value="Billing">Billing & Quotes</option>
-                        <option value="Support">Support & Help</option>
+                        <option value="Bookings">Bookings &amp; Appointments</option>
+                        <option value="Orders">Orders &amp; Tasks</option>
+                        <option value="Billing">Billing &amp; Quotes</option>
+                        <option value="Support">Support &amp; Help</option>
                     </select>
                 </div>
                 <div>
@@ -1388,9 +1447,48 @@
                     <textarea id="tpl-content" rows="4" placeholder="Hi {{name}}, your order has been dispatched..." required class="w-full bg-slate-50 text-slate-900 px-3.5 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-blue-500"></textarea>
                     <p class="text-[11px] text-slate-500 mt-1">Tip: Use variables like <code class="text-blue-600 font-mono">{{name}}</code>, <code class="text-blue-600 font-mono">{{phone}}</code> for dynamic values.</p>
                 </div>
+
+                <!-- Optional Official Meta Submission Panel -->
+                <div class="p-3 bg-emerald-50/70 rounded-2xl border border-emerald-200 space-y-3">
+                    <label class="flex items-center space-x-2 cursor-pointer font-bold text-emerald-950">
+                        <input type="checkbox" id="tpl-submit-meta" onchange="toggleMetaTemplateFields()" class="rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4 flex-shrink-0">
+                        <span><i class="fab fa-meta text-emerald-600 mr-1"></i>Submit to Meta for Official Approval (delivers outside 24h window)</span>
+                    </label>
+                    <div id="tpl-meta-fields" class="hidden space-y-2.5 pt-2 border-t border-emerald-200/80">
+                        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span class="text-slate-600 font-semibold">Meta Template ID:</span>
+                            <code id="tpl-meta-name-preview" class="px-2 py-0.5 rounded bg-white border border-emerald-200 font-mono font-bold text-emerald-800">tpl_message</code>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                                <label class="block text-slate-600 font-bold mb-1">Meta Category</label>
+                                <select id="tpl-meta-category" class="w-full bg-white text-slate-900 px-2.5 py-2 rounded-xl border border-emerald-200 focus:outline-none focus:border-emerald-500">
+                                    <option value="UTILITY">UTILITY (Updates / Orders)</option>
+                                    <option value="MARKETING">MARKETING (Offers / Promo)</option>
+                                    <option value="AUTHENTICATION">AUTHENTICATION (OTP / Alerts)</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-slate-600 font-bold mb-1">Meta Language</label>
+                                <select id="tpl-meta-language" class="w-full bg-white text-slate-900 px-2.5 py-2 rounded-xl border border-emerald-200 focus:outline-none focus:border-emerald-500">
+                                    <option value="en_US">English (en_US)</option>
+                                    <option value="en">English (en)</option>
+                                    <option value="hi">Hindi (hi)</option>
+                                    <option value="en_GB">English UK (en_GB)</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-slate-600 font-bold mb-1">Optional Short Footer</label>
+                            <input type="text" id="tpl-meta-footer" maxlength="60" placeholder="e.g. Reply STOP to unsubscribe" class="w-full bg-white text-slate-900 px-3 py-2 rounded-xl border border-emerald-200 focus:outline-none focus:border-emerald-500"/>
+                        </div>
+                        <p class="text-[10px] text-emerald-800 leading-snug">Variables like <code>{{name}}</code> are automatically converted to Meta <code>{{1}}</code> with sample examples before submission.</p>
+                    </div>
+                </div>
+
                 <div class="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 pt-3.5 border-t border-slate-100">
                     <button type="button" onclick="closeCreateTemplateModal()" class="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold">Cancel</button>
-                    <button type="submit" class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold">Save Template</button>
+                    <button type="submit" id="tpl-create-submit-btn" class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold flex items-center justify-center space-x-1.5"><span>Save Template</span></button>
                 </div>
             </form>
         </div>
@@ -1449,6 +1547,19 @@
             </div>
 
             <div class="flex-1 min-h-0 overflow-y-auto pr-1 mt-4 space-y-4">
+                <!-- Official Meta Template Dispatch Banner & Variables -->
+                <div id="tpl-bulk-meta-banner" class="hidden p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="font-extrabold text-emerald-900 flex items-center gap-1.5">
+                            <i class="fab fa-meta text-emerald-600"></i>
+                            <span id="tpl-bulk-meta-name-label">Official Meta Template</span>
+                        </span>
+                        <span id="tpl-bulk-meta-lang-badge" class="px-2 py-0.5 rounded-full bg-white text-emerald-800 border border-emerald-200 font-mono text-[10px] font-bold">en_US</span>
+                    </div>
+                    <p class="text-[11px] text-emerald-800">Approved Meta templates deliver outside the 24-hour customer window.</p>
+                    <div id="tpl-bulk-meta-params-box" class="space-y-1.5 pt-1"></div>
+                </div>
+
                 <!-- Template Content Preview & Edit -->
                 <div>
                     <div class="flex items-center justify-between mb-1.5">
@@ -1461,6 +1572,8 @@
                     <div id="tpl-bulk-live-preview" class="mt-2 p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 text-[11px] text-slate-700 whitespace-pre-wrap break-words leading-relaxed"></div>
                     <p class="text-[11px] text-slate-400 mt-1">Variables like <code class="bg-slate-100 px-1 py-0.5 rounded text-emerald-700 font-mono">{{name}}</code>, <code class="bg-slate-100 px-1 py-0.5 rounded text-emerald-700 font-mono">{{business}}</code> auto-resolve per contact or use a clean fallback like "there".</p>
                 </div>
+
+                <div id="tpl-bulk-window-warning" class="hidden p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 font-semibold"></div>
 
                 <!-- Recipient Selection Toolbar -->
                 <div>
@@ -1624,6 +1737,11 @@
                     <div>
                         <label class="block text-slate-500 mb-1">WhatsApp Phone Number ID</label>
                         <input type="text" id="set-meta-phone-id" placeholder="e.g. 104829104820192" class="w-full bg-white text-slate-900 px-3.5 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-emerald-500 font-mono"/>
+                    </div>
+                    <div>
+                        <label class="block text-slate-500 mb-1">WhatsApp Business Account ID (WABA ID — for Meta Templates)</label>
+                        <input type="text" id="set-meta-waba-id" placeholder="Auto-detected or paste WABA ID" class="w-full bg-white text-slate-900 px-3.5 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-emerald-500 font-mono"/>
+                        <p class="text-[10px] text-slate-400 mt-1">Auto-discovered in most cases; paste manually if syncing Meta Official Templates asks for WABA ID.</p>
                     </div>
                     <div>
                         <label class="block text-slate-500 mb-1">Webhook Verify Secret Token</label>
@@ -1901,8 +2019,32 @@
         </div>
     </div>
 
+    <!-- ================= MODAL: FILE & MEDIA LIGHTBOX PREVIEW ================= -->
+    <div id="file-preview-modal" onclick="if(event.target === this) closeFilePreviewModal()" class="fixed inset-0 bg-slate-900/75 backdrop-blur-xs z-[120] hidden flex items-center justify-center p-2.5 sm:p-5">
+        <div class="bg-white border border-slate-200 rounded-2xl sm:rounded-3xl max-w-4xl w-full p-3.5 sm:p-5 shadow-2xl max-h-[92dvh] flex flex-col space-y-3">
+            <div class="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100 flex-shrink-0">
+                <div class="flex items-center space-x-2 min-w-0">
+                    <div class="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center text-sm flex-shrink-0"><i class="fas fa-file"></i></div>
+                    <h3 id="preview-modal-filename" class="font-extrabold text-slate-900 text-sm truncate">Attachment Preview</h3>
+                </div>
+                <div class="flex items-center space-x-2 flex-shrink-0">
+                    <a id="preview-modal-open-link" href="#" target="_blank" rel="noopener" class="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs flex items-center space-x-1">
+                        <i class="fas fa-arrow-up-right-from-square text-[10px]"></i><span>Open</span>
+                    </a>
+                    <a id="preview-modal-download-link" href="#" download class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center space-x-1">
+                        <i class="fas fa-download text-[10px]"></i><span>Download</span>
+                    </a>
+                    <button type="button" onclick="closeFilePreviewModal()" class="text-slate-400 hover:text-slate-700 w-8 h-8 rounded-full hover:bg-slate-100 flex items-center justify-center transition">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+            </div>
+            <div id="preview-modal-body" class="flex-1 min-h-[240px] max-h-[75dvh] overflow-auto bg-slate-50 rounded-2xl border border-slate-200 flex items-center justify-center p-2"></div>
+        </div>
+    </div>
+
     <!-- External Modular Application Script -->
-    <script src="/static/app.js?v=20261126-sb1"></script>
+    <script src="/static/app.js?v=20261203-meta1"></script>
 
     <!-- ================================================================
          UI PATCH SCRIPT

@@ -296,6 +296,7 @@ class SupabaseStore:
             "whatsapp_token": str(tenant.get("whatsapp_token") or ""),
             "whatsapp_phone_number_id": str(tenant.get("whatsapp_phone_number_id") or ""),
             "whatsapp_verify_token": str(tenant.get("whatsapp_verify_token") or ""),
+            "whatsapp_waba_id": str(tenant.get("whatsapp_waba_id") or ""),
             "meta_app_secret": str(tenant.get("meta_app_secret") or ""),
             "deepseek_api_key": str(tenant.get("deepseek_api_key") or ""),
             "deepseek_model": str(tenant.get("deepseek_model") or "deepseek-chat"),
@@ -305,7 +306,13 @@ class SupabaseStore:
             "openrouter_guard_model": str(tenant.get("openrouter_guard_model") or "meta-llama/llama-guard-4-12b"),
             "updated_at": str(tenant.get("updated_at") or _now_iso()),
         }
-        return self._upsert("wa_tenants", row, on_conflict="tenant_id")
+        ok = self._upsert("wa_tenants", row, on_conflict="tenant_id")
+        if not ok and self._last_error:
+            low_err = self._last_error.lower()
+            if "pgrst204" in low_err or "whatsapp_waba_id" in low_err:
+                row.pop("whatsapp_waba_id", None)
+                ok = self._upsert("wa_tenants", row, on_conflict="tenant_id")
+        return ok
 
     def save_message_node(self, msg: dict) -> bool:
         tid = str(msg.get("tenant_id") or "default").strip()
@@ -923,6 +930,10 @@ class SupabaseStore:
             return summary
 
         cur = conn.cursor()
+        try:
+            from api.db import extract_wamid_from_payload
+        except ImportError:
+            from db import extract_wamid_from_payload
 
         # 1. Tenants
         tenants = self._select_all("wa_tenants")
@@ -937,10 +948,10 @@ class SupabaseStore:
                     INSERT INTO tenants (
                         tenant_id, email, full_name, business_name, custom_system_prompt,
                         billing_mode, plan_tier, plan_quota, plan_used, plan_expires_at, demo_used,
-                        whatsapp_token, whatsapp_phone_number_id, whatsapp_verify_token, meta_app_secret,
+                        whatsapp_token, whatsapp_phone_number_id, whatsapp_verify_token, whatsapp_waba_id, meta_app_secret,
                         deepseek_api_key, deepseek_model, groq_api_key, groq_model,
                         openrouter_api_key, openrouter_guard_model
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tid, p.get("email", ""), p.get("full_name", ""), p.get("business_name", ""),
@@ -948,7 +959,7 @@ class SupabaseStore:
                         p.get("plan_tier", "payg"), int(p.get("plan_quota") or 0), int(p.get("plan_used") or 0),
                         p.get("plan_expires_at", ""), int(p.get("demo_used") or 0),
                         p.get("whatsapp_token", ""), p.get("whatsapp_phone_number_id", ""),
-                        p.get("whatsapp_verify_token", ""), p.get("meta_app_secret", ""),
+                        p.get("whatsapp_verify_token", ""), p.get("whatsapp_waba_id", ""), p.get("meta_app_secret", ""),
                         p.get("deepseek_api_key", ""),
                         p.get("deepseek_model", "deepseek-chat"), p.get("groq_api_key", ""),
                         p.get("groq_model", "llama-3.3-70b-versatile"),
@@ -964,22 +975,24 @@ class SupabaseStore:
             mid = p.get("id")
             if mid is None:
                 continue
+            raw_pl = p.get("raw_payload") or ""
+            wamid_val = extract_wamid_from_payload(raw_pl)
             cur.execute(
                 """
                 INSERT OR IGNORE INTO messages (
                     id, tenant_id, phone_number, sender_name, message, direction,
                     channel, status, raw_payload, ai_model, latency_ms,
-                    media_type, media_url, media_filename, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    media_type, media_url, media_filename, wamid, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(mid), p.get("tenant_id") or "default", p.get("phone_number") or "",
                     p.get("sender_name") or "User", p.get("message") or "",
                     p.get("direction") or "inbound", p.get("channel") or "meta_whatsapp",
-                    p.get("status") or "received", p.get("raw_payload") or "",
+                    p.get("status") or "received", raw_pl,
                     p.get("ai_model") or None, float(p.get("latency_ms") or 0.0),
                     p.get("media_type") or None, p.get("media_url") or None,
-                    p.get("media_filename") or None, p.get("created_at") or _now_iso(),
+                    p.get("media_filename") or None, wamid_val, p.get("created_at") or _now_iso(),
                 ),
             )
             if cur.rowcount > 0:
@@ -1177,34 +1190,8 @@ class SupabaseStore:
         # 7. Batch-backfill local SQLite rows missing in Supabase
         local_tenants = [dict(r) for r in cur.execute("SELECT * FROM tenants").fetchall()]
         if len(local_tenants) > len(tenants):
-            t_rows = [
-                {
-                    "tenant_id": str(t.get("tenant_id") or "default"),
-                    "email": str(t.get("email") or ""),
-                    "full_name": str(t.get("full_name") or ""),
-                    "business_name": str(t.get("business_name") or ""),
-                    "custom_system_prompt": str(t.get("custom_system_prompt") or ""),
-                    "billing_mode": str(t.get("billing_mode") or "managed_meta"),
-                    "plan_tier": str(t.get("plan_tier") or "payg"),
-                    "plan_quota": int(t.get("plan_quota") or 0),
-                    "plan_used": int(t.get("plan_used") or 0),
-                    "plan_expires_at": str(t.get("plan_expires_at") or ""),
-                    "demo_used": int(t.get("demo_used") or 0),
-                    "whatsapp_token": str(t.get("whatsapp_token") or ""),
-                    "whatsapp_phone_number_id": str(t.get("whatsapp_phone_number_id") or ""),
-                    "whatsapp_verify_token": str(t.get("whatsapp_verify_token") or ""),
-                    "meta_app_secret": str(t.get("meta_app_secret") or ""),
-                    "deepseek_api_key": str(t.get("deepseek_api_key") or ""),
-                    "deepseek_model": str(t.get("deepseek_model") or "deepseek-chat"),
-                    "groq_api_key": str(t.get("groq_api_key") or ""),
-                    "groq_model": str(t.get("groq_model") or "llama-3.3-70b-versatile"),
-                    "openrouter_api_key": str(t.get("openrouter_api_key") or ""),
-                    "openrouter_guard_model": str(t.get("openrouter_guard_model") or "meta-llama/llama-guard-4-12b"),
-                    "updated_at": str(t.get("updated_at") or _now_iso()),
-                }
-                for t in local_tenants
-            ]
-            self._upsert_batches("wa_tenants", t_rows, on_conflict="tenant_id")
+            for t in local_tenants:
+                self.upsert_tenant(t)
 
         local_msgs = [dict(r) for r in cur.execute("SELECT * FROM messages ORDER BY id ASC").fetchall()]
         if len(local_msgs) > len(msgs):

@@ -46,7 +46,7 @@ window.fetch = async function (input, init = {}) {
             const now = Date.now();
             if (now - _lastBillingErrorPrompt > 3500) {
                 _lastBillingErrorPrompt = now;
-                const msg = payload.message || 'Insufficient Growhaz Wallet Coins or Free Demos used up.';
+                const msg = payload.message || payload.error || 'Insufficient Growhaz Wallet Coins or Free Demos used up.';
                 alert(msg);
                 openBillingModal();
             }
@@ -800,6 +800,9 @@ function deleteChatFromMenu() {
         let currentContactName = 'Customer';
         let allConversations = [];
         let allTemplates = [];
+        let allMetaTemplates = [];
+        let metaTemplatesLoadedOnce = false;
+        let currentBulkMetaTemplate = null;
         let allLeads = [];
         let localTypingPhone = null;
         let activeTab = 'chats';
@@ -829,12 +832,17 @@ function deleteChatFromMenu() {
             });
 
             if (tab === 'analytics') refreshGraphAndSecurityPanels();
-            if (tab === 'templates') fetchTemplates();
+            if (tab === 'templates') {
+                fetchTemplates();
+                fetchMetaTemplates();
+            }
             if (tab === 'bookings') fetchBookings();
             if (tab === 'webhooks') fetchWebhooks();
             if (tab === 'broadcast') {
                 if (typeof initCampaignDefaults === 'function') initCampaignDefaults();
                 populateBroadcastTemplateDropdown();
+                populateBroadcastMetaTemplates();
+                if (!metaTemplatesLoadedOnce) fetchMetaTemplates();
                 loadLeadsTable();
                 updateBroadcastContactsCount();
             }
@@ -927,6 +935,9 @@ function deleteChatFromMenu() {
                 if (allTemplates.length === 0 || manual) {
                     await fetchTemplates();
                 }
+                if (!metaTemplatesLoadedOnce || (manual && (activeTab === 'templates' || activeTab === 'broadcast'))) {
+                    fetchMetaTemplates();
+                }
 
                 if (activeTab === 'bookings') fetchBookings();
                 if (activeTab === 'webhooks') fetchWebhooks();
@@ -955,7 +966,13 @@ function deleteChatFromMenu() {
                 const isActive = c.phone_number === currentPhone;
                 const activeClass = isActive ? 'bg-emerald-50/80 border-l-4 border-emerald-600' : 'hover:bg-slate-100/70';
                 const isOutbound = c.last_direction === 'outbound';
-                const dirIcon = isOutbound ? '<i class="fas fa-check-double text-emerald-600 mr-1 text-[10px]"></i>' : '';
+                let dirIcon = '';
+                if (isOutbound) {
+                    if (c.last_status === 'failed') dirIcon = '<i class="fas fa-circle-exclamation text-rose-500 mr-1 text-[10px]" title="Last send failed"></i>';
+                    else if (c.last_status === 'read') dirIcon = '<i class="fas fa-check-double text-sky-500 mr-1 text-[10px]"></i>';
+                    else if (c.last_status === 'delivered') dirIcon = '<i class="fas fa-check-double text-emerald-600 mr-1 text-[10px]"></i>';
+                    else dirIcon = '<i class="fas fa-check text-slate-400 mr-1 text-[10px]"></i>';
+                }
                 const avatarBg = getAvatarColor(c.phone_number);
                 const isBotActive = c.bot_enabled !== 0 && c.bot_enabled !== false;
                 const botBadge = isBotActive
@@ -1177,6 +1194,91 @@ function deleteChatFromMenu() {
             });
         }
 
+        function extractMetaDeliveryError(rawPayload) {
+            if (!rawPayload) return '';
+            try {
+                let obj = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload;
+                if (obj && obj.delivery_error) return String(obj.delivery_error);
+                const inner = obj && (obj.meta_response || obj.meta_api_response);
+                if (inner) {
+                    const parsed = typeof inner === 'string' && inner.trim().startsWith('{') ? JSON.parse(inner) : inner;
+                    if (parsed && parsed.error) {
+                        const err = parsed.error;
+                        return String(err.error_user_msg || err.message || JSON.stringify(err));
+                    }
+                    if (typeof inner === 'string' && !inner.trim().startsWith('{')) return inner;
+                }
+            } catch (_) {}
+            return '';
+        }
+
+        function renderOutboundStatusIcon(status) {
+            const st = String(status || '').toLowerCase();
+            if (st === 'failed') {
+                return '<span class="text-rose-600 font-extrabold inline-flex items-center gap-0.5" title="Delivery failed"><i class="fas fa-circle-exclamation text-[10px]"></i> Failed</span>';
+            }
+            if (st === 'read') {
+                return '<i class="fas fa-check-double text-sky-500 text-[10px]" title="Read"></i>';
+            }
+            if (st === 'delivered') {
+                return '<i class="fas fa-check-double text-emerald-600 text-[10px]" title="Delivered"></i>';
+            }
+            if (st === 'simulated') {
+                return '<span class="text-[9px] text-slate-400 font-semibold" title="Simulated preview">Simulated</span>';
+            }
+            return '<i class="fas fa-check text-slate-400 text-[10px]" title="Sent to WhatsApp"></i>';
+        }
+
+        function openFilePreviewModal(url, filename = 'Attachment', mediaType = 'image') {
+            const modal = document.getElementById('file-preview-modal');
+            const body = document.getElementById('preview-modal-body');
+            const nameEl = document.getElementById('preview-modal-filename');
+            const openEl = document.getElementById('preview-modal-open-link');
+            const dlEl = document.getElementById('preview-modal-download-link');
+            if (!modal || !body || !url) return;
+
+            const cleanName = filename || 'Attachment';
+            const lowerUrl = String(url).toLowerCase();
+            const lowerName = String(cleanName).toLowerCase();
+            if (nameEl) nameEl.textContent = cleanName;
+            if (openEl) openEl.href = url;
+            if (dlEl) {
+                dlEl.href = url;
+                dlEl.setAttribute('download', cleanName);
+            }
+
+            if (mediaType === 'image' || mediaType === 'sticker') {
+                body.innerHTML = `<img src="${escapeHtml(url)}" alt="${escapeHtml(cleanName)}" class="max-w-full max-h-[70dvh] rounded-xl object-contain shadow-sm" />`;
+            } else if (mediaType === 'video') {
+                body.innerHTML = `<video src="${escapeHtml(url)}" controls autoplay class="max-w-full max-h-[70dvh] rounded-xl bg-black"></video>`;
+            } else if (lowerName.endsWith('.pdf') || lowerUrl.includes('.pdf')) {
+                body.innerHTML = `<iframe src="${escapeHtml(url)}" class="w-full h-[68dvh] rounded-xl border-0 bg-white"></iframe>`;
+            } else {
+                body.innerHTML = `
+                    <div class="p-8 text-center space-y-3">
+                        <div class="w-16 h-16 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center text-2xl mx-auto border border-indigo-100">
+                            <i class="fas fa-file-lines"></i>
+                        </div>
+                        <p class="text-sm font-bold text-slate-800 break-all">${escapeHtml(cleanName)}</p>
+                        <p class="text-xs text-slate-500">Preview is not available inline for this file format. Open or download it using the buttons above.</p>
+                    </div>
+                `;
+            }
+
+            modal.classList.remove('hidden');
+        }
+
+        function closeFilePreviewModal() {
+            const modal = document.getElementById('file-preview-modal');
+            const body = document.getElementById('preview-modal-body');
+            if (modal) modal.classList.add('hidden');
+            if (body) body.innerHTML = '';
+        }
+
+        document.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Escape') closeFilePreviewModal();
+        });
+
         function renderMessages(messages, shouldScroll = true, isTyping = false) {
             const container = document.getElementById('messages-container');
             setupScrollListener();
@@ -1212,33 +1314,78 @@ function deleteChatFromMenu() {
                 ` : '';
 
                 let mediaBlock = '';
-                if (m.media_type === 'image' && m.media_url) {
+                const safeUrl = m.media_url ? String(m.media_url) : '';
+                const encUrl = encodeURIComponent(safeUrl);
+                const rawFname = m.media_filename || (m.media_type === 'document' ? 'Document.pdf' : 'Attachment');
+                const encFname = encodeURIComponent(rawFname);
+                const docName = escapeHtml(rawFname);
+
+                if (m.media_type === 'image' && safeUrl) {
                     mediaBlock = `
-                        <div class="mb-1.5 overflow-hidden rounded-xl border border-slate-200/60 max-w-full sm:max-w-[280px]">
-                            <a href="${m.media_url}" target="_blank" title="Click to view full image">
-                                <img src="${m.media_url}" class="w-full h-auto max-h-64 object-cover hover:opacity-95 transition rounded-xl" loading="lazy" />
-                            </a>
+                        <div class="mb-1.5 overflow-hidden rounded-xl border border-slate-200/60 max-w-full sm:max-w-[280px] relative group/img">
+                            <button type="button" onclick="openFilePreviewModal(decodeURIComponent('${encUrl}'), decodeURIComponent('${encFname}'), 'image')" title="Click to preview image" class="block w-full text-left focus:outline-none">
+                                <img src="${escapeHtml(safeUrl)}" class="w-full h-auto max-h-64 object-cover hover:opacity-95 transition rounded-xl" loading="lazy" onerror="this.style.display='none'; this.nextElementSibling.classList.remove('hidden');" />
+                                <div class="hidden p-3 bg-slate-100 text-slate-600 text-[11px] font-semibold rounded-xl flex items-center gap-2">
+                                    <i class="fas fa-image text-emerald-600"></i><span>Image unavailable locally — click to open</span>
+                                </div>
+                            </button>
                         </div>
                     `;
-                } else if (m.media_type === 'document' && m.media_url) {
-                    const docName = escapeHtml(m.media_filename || 'Document.pdf');
+                } else if (m.media_type === 'sticker' && safeUrl) {
                     mediaBlock = `
-                        <div class="mb-1.5 p-2.5 bg-white/95 rounded-xl border border-slate-200/80 flex items-center justify-between space-x-3 max-w-full sm:max-w-[280px] shadow-xs">
-                            <div class="flex items-center space-x-2.5 min-w-0">
-                                <div class="w-9 h-9 rounded-lg bg-red-50 text-red-600 flex items-center justify-center font-bold text-sm flex-shrink-0 border border-red-100">
-                                    <i class="fas fa-file-pdf"></i>
+                        <div class="mb-1.5">
+                            <img src="${escapeHtml(safeUrl)}" alt="Sticker" class="w-28 h-28 object-contain cursor-pointer" onclick="openFilePreviewModal(decodeURIComponent('${encUrl}'), 'Sticker.webp', 'sticker')" loading="lazy" />
+                        </div>
+                    `;
+                } else if (m.media_type === 'video' && safeUrl) {
+                    mediaBlock = `
+                        <div class="mb-1.5 overflow-hidden rounded-xl border border-slate-200/60 max-w-full sm:max-w-[300px] bg-black space-y-1">
+                            <video src="${escapeHtml(safeUrl)}" controls playsinline preload="metadata" class="w-full max-h-60 rounded-t-xl"></video>
+                            <div class="px-2.5 py-1 bg-slate-900 text-white flex items-center justify-between text-[10px]">
+                                <span class="truncate font-semibold">${docName}</span>
+                                <button type="button" onclick="openFilePreviewModal(decodeURIComponent('${encUrl}'), decodeURIComponent('${encFname}'), 'video')" class="text-emerald-300 hover:underline font-bold ml-2">Expand</button>
+                            </div>
+                        </div>
+                    `;
+                } else if (m.media_type === 'document' && safeUrl) {
+                    const lowDoc = rawFname.toLowerCase();
+                    let iconCls = 'fa-file-pdf text-red-600 bg-red-50 border-red-100';
+                    if (lowDoc.endsWith('.xlsx') || lowDoc.endsWith('.xls') || lowDoc.endsWith('.csv')) {
+                        iconCls = 'fa-file-excel text-emerald-600 bg-emerald-50 border-emerald-100';
+                    } else if (lowDoc.endsWith('.doc') || lowDoc.endsWith('.docx')) {
+                        iconCls = 'fa-file-word text-blue-600 bg-blue-50 border-blue-100';
+                    } else if (!lowDoc.endsWith('.pdf')) {
+                        iconCls = 'fa-file-lines text-slate-600 bg-slate-100 border-slate-200';
+                    }
+                    mediaBlock = `
+                        <div class="mb-1.5 p-2.5 bg-white/95 rounded-xl border border-slate-200/80 flex items-center justify-between space-x-2.5 max-w-full sm:max-w-[300px] shadow-xs">
+                            <button type="button" onclick="openFilePreviewModal(decodeURIComponent('${encUrl}'), decodeURIComponent('${encFname}'), 'document')" class="flex items-center space-x-2.5 min-w-0 flex-1 text-left hover:opacity-80 transition">
+                                <div class="w-9 h-9 rounded-lg ${iconCls} flex items-center justify-center font-bold text-sm flex-shrink-0 border">
+                                    <i class="fas ${iconCls.split(' ')[0]}"></i>
                                 </div>
                                 <div class="min-w-0">
                                     <p class="text-xs font-bold text-slate-800 truncate">${docName}</p>
-                                    <span class="text-[10px] text-slate-400 font-medium">Document attachment</span>
+                                    <span class="text-[10px] text-emerald-700 font-semibold">Tap to preview</span>
                                 </div>
-                            </div>
-                            <a href="${m.media_url}" target="_blank" download="${docName}" class="p-1.5 text-slate-500 hover:text-emerald-600 hover:bg-slate-100 rounded-lg transition" title="Download Document">
+                            </button>
+                            <a href="${escapeHtml(safeUrl)}" target="_blank" download="${docName}" class="p-1.5 text-slate-500 hover:text-emerald-600 hover:bg-slate-100 rounded-lg transition flex-shrink-0" title="Download Document">
                                 <i class="fas fa-download text-xs"></i>
                             </a>
                         </div>
                     `;
+                } else if (m.media_type === 'audio') {
+                    mediaBlock = `
+                        <div class="mb-1 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-600">
+                            <i class="fas fa-microphone-slash text-slate-400"></i>
+                            <span>Voice note (voice processing disabled)</span>
+                        </div>
+                    `;
                 }
+
+                const deliveryErr = (isOutbound && m.status === 'failed') ? extractMetaDeliveryError(m.raw_payload) : '';
+                const deliveryErrHtml = deliveryErr
+                    ? `<div class="mt-1 px-2 py-1 rounded-lg bg-rose-50 border border-rose-200 text-[10px] text-rose-700 font-semibold leading-snug"><i class="fas fa-triangle-exclamation mr-1"></i>${escapeHtml(deliveryErr)}</div>`
+                    : '';
 
                 return `
                     <div class="flex items-center ${alignment} group">
@@ -1253,10 +1400,11 @@ function deleteChatFromMenu() {
                             </div>
                             ${mediaBlock}
                             ${m.message ? `<div class="whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed text-[13px]">${escapeHtml(m.message)}</div>` : ''}
+                            ${deliveryErrHtml}
                             <div class="flex items-center justify-end space-x-1.5 pt-0.5 text-[10px] text-slate-500">
                                 ${engineTag}
                                 <span>${formatTime(m.created_at)}</span>
-                                ${isOutbound ? '<i class="fas fa-check-double text-emerald-600 text-[10px]"></i>' : ''}
+                                ${isOutbound ? renderOutboundStatusIcon(m.status) : ''}
                             </div>
                         </div>
                     </div>
@@ -1579,7 +1727,181 @@ function deleteChatFromMenu() {
             }
         }
 
-        function openCreateTemplateModal() { document.getElementById('template-create-modal').classList.remove('hidden'); }
+        function sanitizeMetaTemplateNameClient(raw) {
+            let cleaned = String(raw || '').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+            if (!cleaned || /^\d/.test(cleaned)) cleaned = cleaned ? `tpl_${cleaned}` : 'tpl_message';
+            return cleaned.slice(0, 60).replace(/^_+|_+$/g, '') || 'tpl_message';
+        }
+
+        function _renderMetaParamsInputs(containerId, varCount, prefixId, onInputCallback = '') {
+            const box = document.getElementById(containerId);
+            if (!box) return;
+            const n = parseInt(varCount || 0, 10) || 0;
+            if (n <= 0) {
+                box.classList.add('hidden');
+                box.innerHTML = '';
+                return;
+            }
+            const cbAttr = onInputCallback ? `oninput="${onInputCallback}()"` : '';
+            let html = `<div class="text-[10px] font-extrabold text-emerald-900 uppercase tracking-wider">Template Variable Values (${n}):</div>`;
+            for (let idx = 1; idx <= n; idx++) {
+                const defaultVal = idx === 1 ? '{{name}}' : (idx === 2 ? '{{business}}' : '');
+                const ph = idx === 1 ? 'e.g. {{name}} or Rahul' : `Value for {{${idx}}}`;
+                html += `
+                    <div class="flex items-center gap-2">
+                        <span class="px-2 py-1 rounded bg-white border border-emerald-200 font-mono text-[11px] font-bold text-emerald-800 flex-shrink-0">{{${idx}}}</span>
+                        <input type="text" id="${prefixId}-${idx}" data-meta-param-idx="${idx}" value="${escapeHtml(defaultVal)}" placeholder="${escapeHtml(ph)}" ${cbAttr}
+                               class="flex-1 min-w-0 text-xs px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500" />
+                    </div>
+                `;
+            }
+            box.innerHTML = html;
+            box.classList.remove('hidden');
+        }
+
+        function _collectMetaParamValues(containerId) {
+            const box = document.getElementById(containerId);
+            if (!box || box.classList.contains('hidden')) return [];
+            const inputs = box.querySelectorAll('input[data-meta-param-idx]');
+            return Array.from(inputs).map(inp => String(inp.value || '').trim());
+        }
+
+        async function fetchMetaTemplates(showErrorNotice = false) {
+            metaTemplatesLoadedOnce = true;
+            const grid = document.getElementById('meta-templates-grid');
+            const badge = document.getElementById('meta-templates-count-badge');
+            const banner = document.getElementById('meta-templates-status-banner');
+            try {
+                const res = await fetch('/api/dashboard/meta-templates');
+                if (!res.ok) return;
+                const data = await res.json();
+                allMetaTemplates = Array.isArray(data.templates) ? data.templates : [];
+                if (badge) badge.innerText = `${allMetaTemplates.length} Meta`;
+
+                if (banner) {
+                    if (data.error) {
+                        banner.innerHTML = `
+                            <span><i class="fas fa-circle-info mr-1.5 text-amber-600"></i>${escapeHtml(data.error)}</span>
+                            <button type="button" onclick="openSettingsModal()" class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px]">Open Settings</button>
+                        `;
+                        banner.classList.remove('hidden');
+                    } else if (data.waba_id) {
+                        banner.innerHTML = `<span><i class="fas fa-check-circle mr-1.5 text-emerald-600"></i>Synced with Meta WABA <code class="font-mono font-bold">${escapeHtml(data.waba_id)}</code></span>`;
+                        banner.className = 'p-2 rounded-xl bg-white border border-emerald-200 text-emerald-900 text-[11px] flex flex-wrap items-center justify-between gap-2';
+                        banner.classList.remove('hidden');
+                    } else {
+                        banner.classList.add('hidden');
+                    }
+                }
+                renderMetaTemplatesGrid();
+                populateBroadcastMetaTemplates();
+                if (showErrorNotice && data.error) {
+                    alert(data.error);
+                }
+            } catch (e) {
+                console.error('Meta templates fetch error:', e);
+                if (grid) grid.innerHTML = `<div class="col-span-full text-xs text-rose-600 p-4 text-center">Failed to load Meta templates: ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        function renderMetaTemplatesGrid() {
+            const grid = document.getElementById('meta-templates-grid');
+            if (!grid) return;
+            if (!allMetaTemplates || allMetaTemplates.length === 0) {
+                grid.innerHTML = `<div class="p-6 text-center text-slate-500 text-xs col-span-full bg-white rounded-xl border border-emerald-100">No Meta official templates synced yet. Click <strong>"Submit Meta Template"</strong> to create one or configure WABA ID in Settings.</div>`;
+                return;
+            }
+            const statusStyles = {
+                APPROVED: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+                PENDING: 'bg-amber-100 text-amber-800 border-amber-300',
+                REJECTED: 'bg-rose-100 text-rose-800 border-rose-300',
+                PAUSED: 'bg-slate-200 text-slate-700 border-slate-300'
+            };
+            grid.innerHTML = allMetaTemplates.map(t => {
+                const st = String(t.status || 'PENDING').toUpperCase();
+                const stCls = statusStyles[st] || statusStyles.PENDING;
+                const isApproved = st === 'APPROVED';
+                const encName = encodeURIComponent(t.name || '');
+                return `
+                    <div class="bg-white border border-emerald-200/80 rounded-2xl p-3.5 flex flex-col justify-between space-y-3 shadow-xs min-w-0">
+                        <div class="min-w-0 space-y-2">
+                            <div class="flex items-start justify-between gap-2">
+                                <div class="min-w-0">
+                                    <h4 class="font-extrabold text-slate-900 text-xs font-mono break-all">${escapeHtml(t.name)}</h4>
+                                    <div class="flex flex-wrap items-center gap-1 mt-1">
+                                        <span class="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 text-[10px] font-bold">${escapeHtml(t.category || 'UTILITY')}</span>
+                                        <span class="px-1.5 py-0.2 rounded bg-blue-50 text-blue-700 text-[10px] font-mono font-bold">${escapeHtml(t.language || 'en_US')}</span>
+                                    </div>
+                                </div>
+                                <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold border flex-shrink-0 ${stCls}">${escapeHtml(st)}</span>
+                            </div>
+                            <p class="text-xs text-slate-600 whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed bg-slate-50 p-2.5 rounded-xl border border-slate-200">${escapeHtml(t.body_text || '(No body text)')}</p>
+                            ${t.rejected_reason && t.rejected_reason !== 'NONE' ? `<p class="text-[10px] text-rose-700 font-semibold bg-rose-50 px-2 py-1 rounded-lg border border-rose-200">Rejected: ${escapeHtml(t.rejected_reason)}</p>` : ''}
+                        </div>
+                        <div class="flex items-center justify-between pt-2 border-t border-slate-100">
+                            <button type="button" onclick="openMetaTemplateBulkModal(decodeURIComponent('${encName}'))" ${isApproved ? '' : 'disabled'}
+                                    class="px-3 py-1.5 rounded-lg ${isApproved ? 'bg-emerald-600 hover:bg-emerald-700 text-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'} text-xs font-bold transition flex items-center gap-1.5">
+                                <i class="fas fa-paper-plane"></i><span>${isApproved ? 'Send Bulk' : 'Awaiting Approval'}</span>
+                            </button>
+                            <button type="button" onclick="deleteMetaTemplate(decodeURIComponent('${encName}'))" title="Delete from Meta" class="text-slate-400 hover:text-red-500 p-1.5 transition">
+                                <i class="fas fa-trash"></i>
+                            </button>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function deleteMetaTemplate(name) {
+            if (!name || !confirm(`Delete official Meta template "${name}" permanently from your Meta WABA?`)) return;
+            try {
+                const res = await fetch(`/api/dashboard/meta-templates?name=${encodeURIComponent(name)}`, { method: 'DELETE' });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    alert('Failed to delete Meta template: ' + (data.error || 'Unknown error'));
+                    return;
+                }
+                fetchMetaTemplates();
+            } catch (e) {
+                alert('Error deleting Meta template: ' + e.message);
+            }
+        }
+
+        function updateMetaTemplateNamePreview() {
+            const titleEl = document.getElementById('tpl-title');
+            const prevEl = document.getElementById('tpl-meta-name-preview');
+            if (prevEl && titleEl) {
+                prevEl.textContent = sanitizeMetaTemplateNameClient(titleEl.value);
+            }
+        }
+
+        function toggleMetaTemplateFields() {
+            const cb = document.getElementById('tpl-submit-meta');
+            const box = document.getElementById('tpl-meta-fields');
+            const btn = document.getElementById('tpl-create-submit-btn');
+            const checked = Boolean(cb && cb.checked);
+            if (box) box.classList.toggle('hidden', !checked);
+            if (btn) {
+                btn.innerHTML = checked
+                    ? '<i class="fab fa-meta"></i><span>Submit to Meta &amp; Save</span>'
+                    : '<span>Save Template</span>';
+                btn.className = checked
+                    ? 'w-full sm:w-auto px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center justify-center space-x-1.5'
+                    : 'w-full sm:w-auto px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold flex items-center justify-center space-x-1.5';
+            }
+            updateMetaTemplateNamePreview();
+        }
+
+        function openCreateTemplateModal(defaultSubmitMeta = false) {
+            const modal = document.getElementById('template-create-modal');
+            const form = modal?.querySelector('form');
+            if (form) form.reset();
+            const cb = document.getElementById('tpl-submit-meta');
+            if (cb) cb.checked = Boolean(defaultSubmitMeta);
+            toggleMetaTemplateFields();
+            updateMetaTemplateNamePreview();
+            modal?.classList.remove('hidden');
+        }
         function closeCreateTemplateModal() { document.getElementById('template-create-modal').classList.add('hidden'); }
 
         async function handleCreateTemplateSubmit(e) {
@@ -1587,6 +1909,49 @@ function deleteChatFromMenu() {
             const title = document.getElementById('tpl-title').value.trim();
             const category = document.getElementById('tpl-category').value;
             const content = document.getElementById('tpl-content').value.trim();
+            const submitMeta = Boolean(document.getElementById('tpl-submit-meta')?.checked);
+            const submitBtn = document.getElementById('tpl-create-submit-btn');
+
+            if (submitMeta) {
+                const metaCategory = document.getElementById('tpl-meta-category')?.value || 'UTILITY';
+                const metaLanguage = document.getElementById('tpl-meta-language')?.value || 'en_US';
+                const footerText = (document.getElementById('tpl-meta-footer')?.value || '').trim();
+
+                if (submitBtn) {
+                    submitBtn.disabled = true;
+                    submitBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i><span>Submitting to Meta...</span>';
+                }
+                try {
+                    const res = await fetch('/api/dashboard/meta-templates', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            name: title,
+                            category: metaCategory,
+                            language: metaLanguage,
+                            footer_text: footerText,
+                            body_text: content,
+                            save_local: true
+                        })
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.success) {
+                        alert('Meta Template Submission Failed: ' + (data.error || 'Check Meta credentials & template text'));
+                        return;
+                    }
+                    closeCreateTemplateModal();
+                    alert(data.message || 'Submitted template to Meta for approval!');
+                    await Promise.all([fetchTemplates(), fetchMetaTemplates()]);
+                } catch (err) {
+                    alert('Error submitting Meta template: ' + err.message);
+                } finally {
+                    if (submitBtn) {
+                        submitBtn.disabled = false;
+                        toggleMetaTemplateFields();
+                    }
+                }
+                return;
+            }
 
             await fetch('/api/dashboard/templates', {
                 method: 'POST',
@@ -1654,6 +2019,7 @@ function deleteChatFromMenu() {
         }
 
         function openTemplateBulkModal(templateIdOrTitle, rawContent) {
+            currentBulkMetaTemplate = null;
             let title = 'Message Template';
             let content = '';
 
@@ -1669,6 +2035,11 @@ function deleteChatFromMenu() {
                 content = rawContent || '';
             }
 
+            const metaBanner = document.getElementById('tpl-bulk-meta-banner');
+            if (metaBanner) metaBanner.classList.add('hidden');
+            const paramsBox = document.getElementById('tpl-bulk-meta-params-box');
+            if (paramsBox) paramsBox.innerHTML = '';
+
             currentBulkTemplateTitle = title;
 
             const modalTitleEl = document.getElementById('tpl-bulk-modal-title');
@@ -1676,6 +2047,7 @@ function deleteChatFromMenu() {
 
             const contentEl = document.getElementById('tpl-bulk-content');
             if (contentEl) {
+                contentEl.readOnly = false;
                 contentEl.value = content;
                 contentEl.oninput = () => {
                     const countEl = document.getElementById('tpl-bulk-char-count');
@@ -1718,6 +2090,28 @@ function deleteChatFromMenu() {
 
             const modal = document.getElementById('template-bulk-modal');
             if (modal) modal.classList.remove('hidden');
+        }
+
+        function openMetaTemplateBulkModal(tplName) {
+            const tpl = (allMetaTemplates || []).find(t => t.name === tplName);
+            if (!tpl) {
+                alert('Meta template not found. Click Sync from Meta and try again.');
+                return;
+            }
+            openTemplateBulkModal(tpl.name, tpl.body_text || `[Meta Template: ${tpl.name}]`);
+            currentBulkMetaTemplate = tpl;
+            const metaBanner = document.getElementById('tpl-bulk-meta-banner');
+            const nameLbl = document.getElementById('tpl-bulk-meta-name-label');
+            const langBadge = document.getElementById('tpl-bulk-meta-lang-badge');
+            const contentEl = document.getElementById('tpl-bulk-content');
+            const modalTitleEl = document.getElementById('tpl-bulk-modal-title');
+            if (modalTitleEl) modalTitleEl.innerText = `Send Official Meta Template: ${tpl.name}`;
+            if (nameLbl) nameLbl.textContent = tpl.name;
+            if (langBadge) langBadge.textContent = tpl.language || 'en_US';
+            if (metaBanner) metaBanner.classList.remove('hidden');
+            if (contentEl) contentEl.readOnly = true;
+            _renderMetaParamsInputs('tpl-bulk-meta-params-box', tpl.variable_count || 0, 'tpl-bulk-meta-param', 'updateTemplateBulkCount');
+            updateTemplateBulkCount();
         }
 
         function closeTemplateBulkModal() {
@@ -1908,14 +2302,40 @@ function deleteChatFromMenu() {
                 sendBtn.disabled = recipients.length === 0;
             }
 
-            // Live resolved preview (eliminates literal {{name}})
+            // Live resolved preview (eliminates literal {{name}} & Meta {{1}} params)
             const previewEl = document.getElementById('tpl-bulk-live-preview');
             const contentEl = document.getElementById('tpl-bulk-content');
             if (previewEl && contentEl) {
                 const sampleRecip = recipients[0] || { phone: currentPhone || '', name: currentContactName || '' };
-                const resolved = resolveTemplateClientSide(contentEl.value || '', sampleRecip);
+                let bodyDraft = contentEl.value || '';
+                if (currentBulkMetaTemplate) {
+                    const paramTpls = _collectMetaParamValues('tpl-bulk-meta-params-box');
+                    paramTpls.forEach((pv, i) => {
+                        const resolvedVal = resolveTemplateClientSide(pv, sampleRecip);
+                        bodyDraft = bodyDraft.replace(new RegExp(`\\{\\{\\s*${i + 1}\\s*\\}\\}`, 'g'), () => resolvedVal);
+                    });
+                }
+                const resolved = resolveTemplateClientSide(bodyDraft, sampleRecip);
                 const who = pickRealDisplayName(sampleRecip.name, sampleRecip.phone) || (sampleRecip.phone ? `+${sampleRecip.phone}` : 'recipient');
                 previewEl.innerHTML = `<span class="font-bold text-emerald-800">Preview (${escapeHtml(who)}):</span> ${escapeHtml(resolved || '...')}`;
+            }
+
+            // Warn if sending non-Meta text to expired 24h windows
+            const warnEl = document.getElementById('tpl-bulk-window-warning');
+            if (warnEl) {
+                if (!currentBulkMetaTemplate && recipients.length > 0) {
+                    const dirByPhone = new Map();
+                    getMergedTemplateBulkDirectory().forEach(d => dirByPhone.set(d.phone, d));
+                    const expiredCount = recipients.filter(r => !(dirByPhone.get(r.phone)?.free_window_active)).length;
+                    if (expiredCount > 0) {
+                        warnEl.innerHTML = `<i class="fas fa-triangle-exclamation mr-1"></i>${expiredCount} of ${recipients.length} selected recipient(s) do not have an active 24h window. Plain text may fail to deliver — use an <strong>Approved Meta Official Template</strong> for cold contacts.`;
+                        warnEl.classList.remove('hidden');
+                    } else {
+                        warnEl.classList.add('hidden');
+                    }
+                } else {
+                    warnEl.classList.add('hidden');
+                }
             }
         }
 
@@ -1937,17 +2357,20 @@ function deleteChatFromMenu() {
             const message = (contentEl?.value || '').trim();
             const sendMeta = document.getElementById('tpl-bulk-meta-api')?.checked ?? true;
             const saveLeads = document.getElementById('tpl-bulk-save-leads')?.checked ?? true;
+            const metaTemplate = currentBulkMetaTemplate;
+            const metaParamTpls = metaTemplate ? _collectMetaParamValues('tpl-bulk-meta-params-box') : [];
 
             if (recipients.length === 0) {
                 alert('Please select at least one recipient or enter custom phone numbers.');
                 return;
             }
-            if (!message) {
+            if (!message && !metaTemplate) {
                 alert('Please enter template message content.');
                 return;
             }
 
-            const confirmMsg = `Send personalized template to ${recipients.length} contact(s)${sendMeta ? ' via official Meta WhatsApp' : ' (simulated)'}?`;
+            const labelType = metaTemplate ? `official Meta template "${metaTemplate.name}"` : 'personalized template';
+            const confirmMsg = `Send ${labelType} to ${recipients.length} contact(s)${sendMeta ? ' via official Meta WhatsApp' : ' (simulated)'}?`;
             const okToProceed = await confirmWithBillingEstimate(recipients.map(r => r.phone), confirmMsg);
             if (!okToProceed) return;
 
@@ -1963,10 +2386,11 @@ function deleteChatFromMenu() {
             if (progText) progText.innerHTML = `<i class="fas fa-spinner fa-spin mr-1"></i> Sending to ${recipients.length} recipients...`;
             if (progBar) progBar.style.width = '5%';
             if (progPct) progPct.innerText = '5%';
-            if (logBox) logBox.innerHTML = `<div>🚀 Starting personalized template dispatch to ${recipients.length} recipient(s)...</div>`;
+            if (logBox) logBox.innerHTML = `<div>🚀 Starting ${escapeHtml(labelType)} dispatch to ${recipients.length} recipient(s)...</div>`;
 
             let totalSent = 0;
             let totalFailed = 0;
+            let billingHalted = false;
             const CHUNK_SIZE = 5;
 
             try {
@@ -1977,16 +2401,28 @@ function deleteChatFromMenu() {
                     if (progPct) progPct.innerText = `${pct}%`;
 
                     const payload = {
-                        personalized_messages: chunk.map(r => ({
-                            phone: r.phone,
-                            name: r.name || '',
-                            category: r.category || '',
-                            area: r.area || '',
-                            message: resolveTemplateClientSide(message, r)
-                        })),
+                        personalized_messages: chunk.map(r => {
+                            let bodyPreview = message;
+                            if (metaTemplate && metaParamTpls.length > 0) {
+                                metaParamTpls.forEach((pv, idx) => {
+                                    const val = resolveTemplateClientSide(pv, r);
+                                    bodyPreview = bodyPreview.replace(new RegExp(`\\{\\{\\s*${idx + 1}\\s*\\}\\}`, 'g'), () => val);
+                                });
+                            }
+                            return {
+                                phone: r.phone,
+                                name: r.name || '',
+                                category: r.category || '',
+                                area: r.area || '',
+                                message: resolveTemplateClientSide(bodyPreview, r)
+                            };
+                        }),
+                        meta_template_name: metaTemplate ? metaTemplate.name : '',
+                        meta_template_language: metaTemplate ? (metaTemplate.language || 'en_US') : 'en_US',
+                        meta_template_params: metaParamTpls,
                         send_via_meta: sendMeta,
                         add_as_leads: saveLeads,
-                        lead_source: `Template: ${currentBulkTemplateTitle || 'Direct Send'}`
+                        lead_source: metaTemplate ? `Meta Template: ${metaTemplate.name}` : `Template: ${currentBulkTemplateTitle || 'Direct Send'}`
                     };
 
                     const res = await fetch('/api/dashboard/broadcast', {
@@ -1996,8 +2432,12 @@ function deleteChatFromMenu() {
                     });
 
                     const data = await res.json();
+                    if (data && data.billing && typeof refreshBillingUI === 'function') {
+                        refreshBillingUI(data.billing);
+                    }
                     if (!res.ok || data.error) {
-                        throw new Error(data.error || 'Failed to dispatch template batch');
+                        if (res.status === 402 || res.status === 401) billingHalted = true;
+                        throw new Error(data.error || data.message || 'Failed to dispatch template batch');
                     }
 
                     totalSent += (data.sent || 0);
@@ -2009,11 +2449,20 @@ function deleteChatFromMenu() {
                         });
                         logBox.scrollTop = logBox.scrollHeight;
                     }
+                    if (data.billing_halted) {
+                        billingHalted = true;
+                        if (logBox) {
+                            logBox.innerHTML += `<div class="text-rose-600 font-bold">⛔ Stopped early: ${escapeHtml(data.billing_error || 'Wallet balance exhausted.')}</div>`;
+                        }
+                        break;
+                    }
                 }
 
                 if (progBar) progBar.style.width = '100%';
                 if (progPct) progPct.innerText = '100%';
-                if (progText) progText.innerHTML = `<i class="fas fa-check-circle text-emerald-600 mr-1"></i> Completed!`;
+                if (progText) progText.innerHTML = billingHalted
+                    ? `<i class="fas fa-circle-exclamation text-amber-600 mr-1"></i> Halted cleanly`
+                    : `<i class="fas fa-check-circle text-emerald-600 mr-1"></i> Completed!`;
                 if (logBox) {
                     logBox.innerHTML += `<div class="text-emerald-700 font-bold mt-1">🏁 Finished: ${totalSent} sent, ${totalFailed} failed (Total: ${recipients.length})</div>`;
                 }
@@ -2022,9 +2471,11 @@ function deleteChatFromMenu() {
                 if (typeof loadLeadsTable === 'function') loadLeadsTable();
 
                 setTimeout(() => {
-                    alert(`Template successfully dispatched: ${totalSent} sent, ${totalFailed} failed!`);
-                    closeTemplateBulkModal();
-                }, 800);
+                    alert(`Template dispatch finished: ${totalSent} sent, ${totalFailed} failed!`);
+                    if (totalFailed === 0 && !billingHalted) {
+                        closeTemplateBulkModal();
+                    }
+                }, 400);
             } catch (err) {
                 console.error('Template bulk send error:', err);
                 if (progText) progText.innerHTML = `<i class="fas fa-circle-exclamation text-rose-600 mr-1"></i> Send failed`;
@@ -2165,16 +2616,78 @@ function deleteChatFromMenu() {
         function closeMediaModal() {
             document.getElementById('media-modal').classList.add('hidden');
             document.getElementById('media-upload-form').reset();
+            const pre = document.getElementById('media-pre-preview');
+            if (pre) {
+                pre.innerHTML = '';
+                pre.classList.add('hidden');
+            }
+            const prog = document.getElementById('media-upload-progress');
+            if (prog) prog.classList.add('hidden');
             updateMediaFileInput();
         }
 
         function updateMediaFileInput() {
-            const mediaType = document.querySelector('input[name="modal_media_type"]:checked').value;
+            const checked = document.querySelector('input[name="modal_media_type"]:checked');
+            const mediaType = checked ? checked.value : 'image';
             const fileInput = document.getElementById('media-file-input');
+            const pre = document.getElementById('media-pre-preview');
+            if (pre) {
+                pre.innerHTML = '';
+                pre.classList.add('hidden');
+            }
+            if (!fileInput) return;
             if (mediaType === 'image') {
                 fileInput.accept = "image/jpeg,image/png,image/webp";
+            } else if (mediaType === 'video') {
+                fileInput.accept = "video/mp4,video/3gpp,video/quicktime";
             } else {
-                fileInput.accept = "application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain";
+                fileInput.accept = ".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/plain,text/csv";
+            }
+        }
+
+        function previewSelectedUploadFile() {
+            const fileInput = document.getElementById('media-file-input');
+            const pre = document.getElementById('media-pre-preview');
+            if (!fileInput || !pre) return;
+            const file = fileInput.files && fileInput.files[0];
+            if (!file) {
+                pre.innerHTML = '';
+                pre.classList.add('hidden');
+                return;
+            }
+            const sizeKb = file.size >= 1048576
+                ? `${(file.size / 1048576).toFixed(2)} MB`
+                : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+
+            if (file.type && file.type.startsWith('image/')) {
+                const reader = new FileReader();
+                reader.onload = (ev) => {
+                    pre.innerHTML = `
+                        <div class="flex items-center space-x-3">
+                            <img src="${ev.target.result}" alt="Preview" class="w-16 h-16 rounded-xl object-cover border border-slate-200 flex-shrink-0" />
+                            <div class="min-w-0">
+                                <p class="text-xs font-bold text-slate-800 truncate">${escapeHtml(file.name)}</p>
+                                <p class="text-[10px] text-slate-500">${sizeKb} • Image</p>
+                            </div>
+                        </div>
+                    `;
+                    pre.classList.remove('hidden');
+                };
+                reader.readAsDataURL(file);
+            } else {
+                const icon = file.type && file.type.startsWith('video/') ? 'fa-film text-indigo-600' : 'fa-file-lines text-emerald-600';
+                pre.innerHTML = `
+                    <div class="flex items-center space-x-2.5">
+                        <div class="w-10 h-10 rounded-xl bg-white border border-slate-200 flex items-center justify-center text-base flex-shrink-0">
+                            <i class="fas ${icon}"></i>
+                        </div>
+                        <div class="min-w-0">
+                            <p class="text-xs font-bold text-slate-800 truncate">${escapeHtml(file.name)}</p>
+                            <p class="text-[10px] text-slate-500">${sizeKb} • ${escapeHtml(file.type || 'File')}</p>
+                        </div>
+                    </div>
+                `;
+                pre.classList.remove('hidden');
             }
         }
 
@@ -2188,14 +2701,24 @@ function deleteChatFromMenu() {
                 alert("Please select a file to send.");
                 return;
             }
+            if (file.size > 16 * 1024 * 1024) {
+                alert("File exceeds WhatsApp 16 MB limit.");
+                return;
+            }
 
             const mediaType = document.querySelector('input[name="modal_media_type"]:checked').value;
             const caption = document.getElementById('media-caption-input').value.trim();
             const sendViaMeta = document.getElementById('media-send-meta').checked;
             const btn = document.getElementById('media-submit-btn');
+            const progBox = document.getElementById('media-upload-progress');
+            const progBar = document.getElementById('media-progress-bar');
+            const progTxt = document.getElementById('media-progress-text');
 
             btn.disabled = true;
             btn.innerHTML = `<i class="fas fa-spinner fa-spin mr-1"></i> Uploading & Sending...`;
+            if (progBox) progBox.classList.remove('hidden');
+            if (progBar) progBar.style.width = '5%';
+            if (progTxt) progTxt.textContent = '5%';
 
             try {
                 const formData = new FormData();
@@ -2205,23 +2728,65 @@ function deleteChatFromMenu() {
                 formData.append('send_via_meta', sendViaMeta);
                 formData.append('file', file);
 
-                const res = await fetch('/api/dashboard/send-media', {
-                    method: 'POST',
-                    body: formData
+                const result = await new Promise((resolve, reject) => {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('POST', '/api/dashboard/send-media', true);
+                    const tok = localStorage.getItem(AUTH_TOKEN_KEY);
+                    if (tok) xhr.setRequestHeader('Authorization', 'Bearer ' + tok);
+
+                    xhr.upload.onprogress = (ev) => {
+                        if (ev.lengthComputable) {
+                            const pct = Math.min(95, Math.max(5, Math.round((ev.loaded / ev.total) * 95)));
+                            if (progBar) progBar.style.width = pct + '%';
+                            if (progTxt) progTxt.textContent = pct + '%';
+                        }
+                    };
+                    xhr.onload = () => {
+                        let parsed = {};
+                        try { parsed = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+                        resolve({ status: xhr.status, data: parsed });
+                    };
+                    xhr.onerror = () => reject(new Error('Network error while uploading file.'));
+                    xhr.send(formData);
                 });
 
-                if (res.ok) {
-                    closeMediaModal();
-                    await fetchData(true);
-                } else {
-                    const err = await res.json();
-                    alert("Failed to send attachment: " + (err.error || 'Server error'));
+                if (progBar) progBar.style.width = '100%';
+                if (progTxt) progTxt.textContent = '100%';
+
+                const { status, data } = result;
+                if (data && data.billing && typeof refreshBillingUI === 'function') {
+                    refreshBillingUI(data.billing);
                 }
+
+                if (status === 401) {
+                    localStorage.removeItem(AUTH_TOKEN_KEY);
+                    isAuthenticated = false;
+                    showAuthScreen(false);
+                    return;
+                }
+                if (status === 402) {
+                    alert(data.message || data.error || 'Insufficient Growhaz Wallet Coins.');
+                    openBillingModal();
+                    return;
+                }
+                if (status < 200 || status >= 300) {
+                    alert("Failed to send attachment: " + (data.error || data.detail || `Server error (${status})`));
+                    return;
+                }
+                if (data.status === 'failed') {
+                    await fetchData(true);
+                    alert("Saved attachment, but Meta delivery failed: " + (data.meta_error || "Check 24h customer window or Meta credentials."));
+                    return;
+                }
+
+                closeMediaModal();
+                await fetchData(true);
             } catch (err) {
                 alert("Upload error: " + err.message);
             } finally {
                 btn.disabled = false;
                 btn.innerHTML = `<i class="fas fa-paper-plane text-xs"></i> <span>Send Attachment</span>`;
+                if (progBox) progBox.classList.add('hidden');
             }
         }
 
@@ -2304,6 +2869,8 @@ function deleteChatFromMenu() {
                 document.getElementById('set-groq-model').value = s.groq_model || 'llama-3.3-70b-versatile';
                 if (s.whatsapp_token_set) document.getElementById('set-meta-token').placeholder = `Configured: ${s.whatsapp_token_masked}`;
                 document.getElementById('set-meta-phone-id').value = s.whatsapp_phone_number_id || '';
+                const wabaEl = document.getElementById('set-meta-waba-id');
+                if (wabaEl) wabaEl.value = s.whatsapp_waba_id || '';
                 document.getElementById('set-meta-verify-token').value = s.whatsapp_verify_token || '';
                 const appSecEl = document.getElementById('set-meta-app-secret');
                 if (appSecEl && s.meta_app_secret_set) {
@@ -2344,6 +2911,7 @@ function deleteChatFromMenu() {
             const groqModel = document.getElementById('set-groq-model').value;
             const metaToken = document.getElementById('set-meta-token').value.trim();
             const phoneId = document.getElementById('set-meta-phone-id').value.trim();
+            const wabaId = (document.getElementById('set-meta-waba-id')?.value || '').trim();
             const verifyToken = document.getElementById('set-meta-verify-token').value.trim();
             const metaAppSecret = (document.getElementById('set-meta-app-secret')?.value || '').trim();
             const orSec = document.getElementById('set-openrouter-section');
@@ -2363,6 +2931,7 @@ function deleteChatFromMenu() {
                 groq_model: groqModel,
                 whatsapp_token: metaToken,
                 whatsapp_phone_number_id: phoneId,
+                whatsapp_waba_id: wabaId,
                 whatsapp_verify_token: verifyToken
             };
             if (metaAppSecret) bodyPayload.meta_app_secret = metaAppSecret;
@@ -3834,6 +4403,7 @@ function deleteChatFromMenu() {
 
             let totalSent = 0;
             let totalFailed = 0;
+            let billingHalted = false;
             const SEND_CHUNK_SIZE = 5;
             const totalValid = valid.length;
 
@@ -3851,6 +4421,7 @@ function deleteChatFromMenu() {
                     try {
                         const payload = {
                             personalized_messages: chunk.map(l => ({
+                                id: l.id,
                                 phone: l.phone,
                                 name: l.business_name,
                                 message: l.personalized_message,
@@ -3870,7 +4441,19 @@ function deleteChatFromMenu() {
                         });
 
                         const data = await res.json();
+                        if (data && data.billing && typeof refreshBillingUI === 'function') {
+                            refreshBillingUI(data.billing);
+                        }
                         if (!res.ok || data.error) {
+                            if (res.status === 402 || res.status === 401) {
+                                billingHalted = true;
+                                chunk.forEach(l => { l.status = 'failed'; });
+                                totalFailed += chunk.length;
+                                if (logBox) {
+                                    logBox.innerHTML += `<div class="text-rose-600 font-bold">⛔ [HALTED] ${escapeHtml(data.error || data.message || 'Billing/auth required')}</div>`;
+                                }
+                                break;
+                            }
                             throw new Error(data.error || `HTTP ${res.status} on batch ${batchNum}`);
                         }
 
@@ -3879,7 +4462,11 @@ function deleteChatFromMenu() {
 
                         if (data.results && Array.isArray(data.results)) {
                             data.results.forEach(r => {
-                                const lead = campaignLeads.find(l => l.phone === r.phone || (l.business_name && l.business_name === r.name));
+                                const rPhoneNorm = normalizePhoneDigits(String(r.phone || '').replace(/\D/g, ''), false);
+                                const lead = campaignLeads.find(l =>
+                                    (r.client_id !== undefined && l.id === r.client_id) ||
+                                    (rPhoneNorm && normalizePhoneDigits(String(l.phone || '').replace(/\D/g, ''), false) === rPhoneNorm && l.status !== 'sent' && l.status !== 'failed')
+                                );
                                 if (lead) {
                                     lead.status = (r.status === 'sent' || r.status === 'simulated') ? 'sent' : 'failed';
                                 }
@@ -3890,6 +4477,14 @@ function deleteChatFromMenu() {
                                     logBox.innerHTML += `<div class="${color}">${icon} [${r.status.toUpperCase()}] ${escapeHtml(r.name || r.phone)}: ${escapeHtml(r.status)} ${r.error ? `(${escapeHtml(r.error)})` : ''}</div>`;
                                 }
                             });
+                        }
+                        if (data.billing_halted) {
+                            billingHalted = true;
+                            if (logBox) {
+                                logBox.innerHTML += `<div class="text-rose-600 font-bold">⛔ Campaign stopped: ${escapeHtml(data.billing_error || 'Insufficient coins')}</div>`;
+                            }
+                            renderCampaignLeadsTable();
+                            break;
                         }
                     } catch (batchErr) {
                         console.error(`Batch ${batchNum} error:`, batchErr);
@@ -3910,7 +4505,9 @@ function deleteChatFromMenu() {
 
                 if (progBar) progBar.style.width = '100%';
                 if (progPct) progPct.innerText = '100%';
-                if (progText) progText.innerHTML = `<i class="fas fa-check-circle text-emerald-600 mr-1"></i> Campaign Finished!`;
+                if (progText) progText.innerHTML = billingHalted
+                    ? `<i class="fas fa-circle-exclamation text-amber-600 mr-1"></i> Campaign Halted (Billing/Auth)`
+                    : `<i class="fas fa-check-circle text-emerald-600 mr-1"></i> Campaign Finished!`;
                 if (logBox) {
                     logBox.innerHTML += `<div class="text-emerald-700 font-bold border-t border-slate-200 pt-1 mt-1">🏁 Campaign Complete: ${totalSent} delivered, ${totalFailed} failed.</div>`;
                     logBox.scrollTop = logBox.scrollHeight;
@@ -3920,7 +4517,7 @@ function deleteChatFromMenu() {
                 if (typeof fetchData === 'function') fetchData();
                 if (typeof loadLeadsTable === 'function') loadLeadsTable();
 
-                alert(`🎉 Campaign completed! ${totalSent} messages dispatched successfully, ${totalFailed} failed. All conversations and leads have been updated in your CRM.`);
+                alert(`🎉 Campaign finished: ${totalSent} messages dispatched successfully, ${totalFailed} failed.`);
             } catch (err) {
                 console.error("Campaign send fatal error:", err);
                 if (progText) progText.innerHTML = `<i class="fas fa-circle-exclamation text-rose-600 mr-1"></i> Dispatch encountered an issue`;
@@ -4009,21 +4606,61 @@ function deleteChatFromMenu() {
         function populateBroadcastTemplateDropdown() {
             const select = document.getElementById('broadcast-template-select');
             if (!select) return;
-            select.innerHTML = '<option value="">-- Choose Template --</option>' +
+            select.innerHTML = '<option value="">-- Choose Local Template --</option>' +
                 allTemplates.map(t => `<option value="${escapeHtml(t.content)}">${escapeHtml(t.title)}</option>`).join('');
         }
 
         function insertBroadcastTemplate() {
             const select = document.getElementById('broadcast-template-select');
             const input = document.getElementById('broadcast-message-input');
+            const metaSelect = document.getElementById('broadcast-meta-template-select');
             if (select && input && select.value) {
+                if (metaSelect && metaSelect.value) {
+                    metaSelect.value = '';
+                    onBroadcastMetaTemplateChange();
+                }
                 input.value = select.value;
             }
+        }
+
+        function populateBroadcastMetaTemplates() {
+            const select = document.getElementById('broadcast-meta-template-select');
+            if (!select) return;
+            const prevVal = select.value || '';
+            const approved = (allMetaTemplates || []).filter(t => String(t.status || '').toUpperCase() === 'APPROVED');
+            select.innerHTML = '<option value="">-- Optional: Send Standard Text (Requires Active 24h Window) --</option>' +
+                approved.map(t => `<option value="${escapeHtml(t.name)}">${escapeHtml(t.name)} (${escapeHtml(t.category || 'UTILITY')} • ${escapeHtml(t.language || 'en_US')})</option>`).join('');
+            if (prevVal && approved.some(t => t.name === prevVal)) {
+                select.value = prevVal;
+            }
+            onBroadcastMetaTemplateChange();
+        }
+
+        function onBroadcastMetaTemplateChange() {
+            const select = document.getElementById('broadcast-meta-template-select');
+            const msgInput = document.getElementById('broadcast-message-input');
+            const box = document.getElementById('broadcast-meta-params-box');
+            const tplName = select ? select.value : '';
+            if (!tplName) {
+                if (box) {
+                    box.innerHTML = '';
+                    box.classList.add('hidden');
+                }
+                if (msgInput) msgInput.readOnly = false;
+                return;
+            }
+            const tpl = (allMetaTemplates || []).find(t => t.name === tplName);
+            if (tpl && msgInput) {
+                msgInput.value = tpl.body_text || `[Meta Template: ${tpl.name}]`;
+                msgInput.readOnly = true;
+            }
+            _renderMetaParamsInputs('broadcast-meta-params-box', tpl ? (tpl.variable_count || 0) : 0, 'broadcast-meta-param');
         }
 
         async function startBulkBroadcast() {
             const numInput = document.getElementById('broadcast-numbers-input');
             const msgInput = document.getElementById('broadcast-message-input');
+            const metaSelect = document.getElementById('broadcast-meta-template-select');
             const sendMeta = document.getElementById('broadcast-send-meta').checked;
             const saveLeads = document.getElementById('broadcast-save-leads').checked;
             const btn = document.getElementById('broadcast-send-btn');
@@ -4035,18 +4672,24 @@ function deleteChatFromMenu() {
             const logBox = document.getElementById('broadcast-log-box');
 
             const validNumbers = parseBroadcastNumbers(numInput.value);
-            const message = (msgInput.value || '').trim();
+            const metaTplName = (metaSelect?.value || '').trim();
+            const metaTplObj = metaTplName ? (allMetaTemplates || []).find(t => t.name === metaTplName) : null;
+            const metaParamTpls = metaTplName ? _collectMetaParamValues('broadcast-meta-params-box') : [];
+            const message = (msgInput.value || '').trim() || (metaTplName ? `[Meta Template: ${metaTplName}]` : '');
 
             if (validNumbers.length === 0) {
                 alert('Please enter at least one valid 10+ digit phone number.');
                 return;
             }
-            if (!message) {
-                alert('Please write a message before broadcasting.');
+            if (!message && !metaTplName) {
+                alert('Please write a message or select an Official Meta Approved Template before broadcasting.');
                 return;
             }
 
-            const confirmMsg = `Are you sure you want to send this message to ${validNumbers.length} recipients${sendMeta ? ' via official Meta WhatsApp' : ' (simulated)'}?`;
+            const modeNote = metaTplName
+                ? `official Meta template "${metaTplName}"`
+                : (sendMeta ? 'official Meta WhatsApp' : 'simulated WhatsApp');
+            const confirmMsg = `Are you sure you want to send ${modeNote} to ${validNumbers.length} recipients?`;
             const okToProceed = await confirmWithBillingEstimate(validNumbers, confirmMsg);
             if (!okToProceed) return;
 
@@ -4054,8 +4697,17 @@ function deleteChatFromMenu() {
             btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Sending Broadcast...';
             statusBadge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800';
             statusBadge.innerText = 'Broadcasting...';
-            progressBar.style.width = '20%';
-            logBox.innerHTML = `<div class="text-indigo-600 font-bold">🚀 Starting broadcast to ${validNumbers.length} recipients...</div>`;
+            progressBar.style.width = '5%';
+            statTotal.innerText = validNumbers.length;
+            statSent.innerText = '0';
+            statFailed.innerText = '0';
+            logBox.innerHTML = `<div class="text-indigo-600 font-bold">🚀 Starting chunked broadcast to ${validNumbers.length} recipients (${metaTplName ? `Meta Template: ${escapeHtml(metaTplName)}` : 'Standard Text'})...</div>`;
+
+            let totalSent = 0;
+            let totalFailed = 0;
+            let outside24hWarnings = 0;
+            let billingHalted = false;
+            const CHUNK_SIZE = 10;
 
             try {
                 const directoryNames = {};
@@ -4063,44 +4715,77 @@ function deleteChatFromMenu() {
                     if (d.phone && d.name) directoryNames[d.phone] = d.name;
                 });
 
-                const res = await fetch('/api/dashboard/broadcast', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        phone_numbers: validNumbers,
-                        recipient_names: directoryNames,
-                        message: message,
-                        send_via_meta: sendMeta,
-                        add_as_leads: saveLeads,
-                        lead_source: 'Bulk Broadcast'
-                    })
-                });
+                for (let i = 0; i < validNumbers.length; i += CHUNK_SIZE) {
+                    const chunk = validNumbers.slice(i, i + CHUNK_SIZE);
+                    const pct = Math.max(8, Math.round((i / validNumbers.length) * 100));
+                    progressBar.style.width = `${pct}%`;
 
-                const data = await res.json();
-                if (!res.ok || data.error) {
-                    throw new Error(data.error || 'Failed to complete broadcast');
+                    const res = await fetch('/api/dashboard/broadcast', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            phone_numbers: chunk,
+                            recipient_names: directoryNames,
+                            message: message,
+                            meta_template_name: metaTplName,
+                            meta_template_language: metaTplObj?.language || 'en_US',
+                            meta_template_params: metaParamTpls,
+                            send_via_meta: sendMeta,
+                            add_as_leads: saveLeads,
+                            lead_source: metaTplName ? `Meta Template: ${metaTplName}` : 'Bulk Broadcast'
+                        })
+                    });
+
+                    const data = await res.json();
+                    if (data && data.billing && typeof refreshBillingUI === 'function') {
+                        refreshBillingUI(data.billing);
+                    }
+                    if (!res.ok || data.error) {
+                        if (res.status === 402 || res.status === 401) billingHalted = true;
+                        throw new Error(data.error || data.message || 'Failed to complete broadcast batch');
+                    }
+
+                    totalSent += (data.sent || 0);
+                    totalFailed += (data.failed || 0);
+                    outside24hWarnings += (data.outside_24h_warnings || 0);
+
+                    statSent.innerText = totalSent;
+                    statFailed.innerText = totalFailed;
+
+                    if (Array.isArray(data.results)) {
+                        data.results.forEach(r => {
+                            const icon = r.status === 'sent' || r.status === 'simulated' ? '✅' : '❌';
+                            const color = r.status === 'sent' || r.status === 'simulated' ? 'text-slate-700' : 'text-rose-600 font-bold';
+                            logBox.innerHTML += `<div class="${color}">${icon} +${escapeHtml(r.phone)}: ${escapeHtml(r.status)}${r.error ? ` (${escapeHtml(r.error)})` : ''}</div>`;
+                        });
+                        logBox.scrollTop = logBox.scrollHeight;
+                    }
+
+                    if (data.billing_halted) {
+                        billingHalted = true;
+                        logBox.innerHTML += `<div class="text-rose-600 font-bold">⛔ Broadcast stopped early: ${escapeHtml(data.billing_error || 'Wallet balance exhausted.')}</div>`;
+                        break;
+                    }
                 }
 
-                statTotal.innerText = data.total;
-                statSent.innerText = data.sent;
-                statFailed.innerText = data.failed;
                 progressBar.style.width = '100%';
 
-                if (data.failed > 0) {
+                if (billingHalted) {
+                    statusBadge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800';
+                    statusBadge.innerText = 'Halted (Billing/Auth)';
+                } else if (totalFailed > 0) {
                     statusBadge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800';
-                    statusBadge.innerText = `Completed with ${data.failed} fails`;
+                    statusBadge.innerText = `Completed with ${totalFailed} fails`;
                 } else {
                     statusBadge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800';
                     statusBadge.innerText = 'All Sent Successfully!';
                 }
 
-                let logsHtml = `<div class="text-emerald-600 font-bold">✅ Completed: ${data.sent} sent, ${data.failed} failed.</div>`;
-                data.results.forEach(r => {
-                    const icon = r.status === 'sent' || r.status === 'simulated' ? '✅' : '❌';
-                    const color = r.status === 'sent' || r.status === 'simulated' ? 'text-slate-700' : 'text-rose-600 font-bold';
-                    logsHtml += `<div class="${color}">${icon} +${r.phone}: ${r.status}${r.error ? ` (${r.error})` : ''}</div>`;
-                });
-                logBox.innerHTML = logsHtml;
+                logBox.innerHTML += `<div class="text-emerald-700 font-bold border-t border-slate-200 pt-1 mt-1">✅ Finished: ${totalSent} sent, ${totalFailed} failed.</div>`;
+                if (outside24hWarnings > 0) {
+                    logBox.innerHTML += `<div class="text-amber-700 font-semibold">⚠️ Note: ${outside24hWarnings} recipient(s) had expired 24h windows — if Meta rejects free-form text, pick an Approved Meta Template above.</div>`;
+                }
+                logBox.scrollTop = logBox.scrollHeight;
 
                 // Refresh Leads and Conversations
                 loadLeadsTable();
@@ -4109,7 +4794,7 @@ function deleteChatFromMenu() {
             } catch (err) {
                 statusBadge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800';
                 statusBadge.innerText = 'Error';
-                logBox.innerHTML += `<div class="text-rose-600 font-bold">❌ Error: ${err.message}</div>`;
+                logBox.innerHTML += `<div class="text-rose-600 font-bold">❌ Error: ${escapeHtml(err.message)}</div>`;
                 alert('Broadcast failed: ' + err.message);
             } finally {
                 btn.disabled = false;

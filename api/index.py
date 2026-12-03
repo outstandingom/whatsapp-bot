@@ -6,10 +6,11 @@ import hmac
 import hashlib
 import asyncio
 import logging
+import mimetypes
 import httpx
 from fastapi import FastAPI, Request, Response, Form, Query, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv, set_key
 
@@ -37,6 +38,12 @@ try:
         upload_meta_media,
         send_meta_whatsapp_media,
         download_meta_media,
+        discover_meta_waba_id,
+        fetch_meta_templates,
+        create_meta_template,
+        delete_meta_template,
+        send_meta_whatsapp_template,
+        parse_meta_error,
         UPLOAD_DIR,
     )
 except ImportError:
@@ -55,6 +62,12 @@ except ImportError:
         upload_meta_media,
         send_meta_whatsapp_media,
         download_meta_media,
+        discover_meta_waba_id,
+        fetch_meta_templates,
+        create_meta_template,
+        delete_meta_template,
+        send_meta_whatsapp_template,
+        parse_meta_error,
         UPLOAD_DIR,
     )
 
@@ -75,11 +88,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Mount static files and uploaded media
+# Mount static files; uploaded media served via resilient /uploads/{filename} handler below
 os.makedirs(STATIC_DIR, exist_ok=True)
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 SERVER_START_TIME = time.time()
 
@@ -137,19 +149,23 @@ def _resolve_tenant_credentials(tenant: dict) -> dict:
     own_wa_token = (tenant.get("whatsapp_token") or "").strip()
     own_wa_phone_id = (tenant.get("whatsapp_phone_number_id") or "").strip()
     own_verify_token = (tenant.get("whatsapp_verify_token") or "").strip()
+    own_waba_id = (tenant.get("whatsapp_waba_id") or "").strip()
 
     billing_mode = (tenant.get("billing_mode") or "managed_meta").strip()
     if own_wa_token and own_wa_phone_id:
         wa_token = own_wa_token
         wa_phone_id = own_wa_phone_id
+        wa_waba_id = own_waba_id
         has_own_meta = True
     elif is_admin or billing_mode == "managed_meta":
         wa_token = get_env_var("WHATSAPP_TOKEN")
         wa_phone_id = get_env_var("WHATSAPP_PHONE_NUMBER_ID")
+        wa_waba_id = own_waba_id or get_env_var("WHATSAPP_WABA_ID")
         has_own_meta = False
     else:
         wa_token = ""
         wa_phone_id = ""
+        wa_waba_id = own_waba_id
         has_own_meta = False
 
     verify_token = own_verify_token or get_env_var("WHATSAPP_VERIFY_TOKEN", "")
@@ -166,9 +182,28 @@ def _resolve_tenant_credentials(tenant: dict) -> dict:
         "whatsapp_token": wa_token,
         "whatsapp_phone_number_id": wa_phone_id,
         "whatsapp_verify_token": verify_token,
+        "whatsapp_waba_id": wa_waba_id,
         "meta_app_secret": app_secret,
         "has_own_meta": has_own_meta,
     }
+
+
+async def _resolve_or_discover_waba_id(tenant: dict, creds: dict) -> str:
+    """Return configured WABA ID or auto-discover and cache it from Meta Graph API."""
+    if creds.get("whatsapp_waba_id"):
+        return creds["whatsapp_waba_id"]
+    if not creds.get("whatsapp_token"):
+        return ""
+    found = await asyncio.to_thread(
+        discover_meta_waba_id,
+        creds["whatsapp_token"],
+        creds.get("whatsapp_phone_number_id", ""),
+    )
+    if found:
+        tid = creds.get("tenant_id") or (tenant or {}).get("tenant_id") or "default"
+        db.update_tenant_settings(tid, whatsapp_waba_id=found)
+        creds["whatsapp_waba_id"] = found
+    return found
 
 
 def _pick_real_recipient_name(explicit_name: str, profile: dict, phone_key: str) -> str:
@@ -535,8 +570,11 @@ async def _process_meta_webhook_job(job: dict):
     media_type = None
     media_url = None
     media_filename = None
+    has_real_caption = False
     is_voice = False
     voice_unclear_reply = ""
+    voice_disabled_reply = ""
+    incoming_wamid = str(msg.get("id") or "").strip()
 
     if msg_type == "text":
         user_text = msg.get("text", {}).get("body", "").strip()
@@ -544,50 +582,86 @@ async def _process_meta_webhook_job(job: dict):
         media_type = "image"
         img_data = msg.get("image", {})
         user_text = img_data.get("caption", "").strip()
+        has_real_caption = bool(user_text)
         media_id = img_data.get("id")
         if media_id:
             media_url, media_filename, _ = await asyncio.to_thread(
                 download_meta_media, media_id, ".jpg", creds["whatsapp_token"]
             )
+            media_url = media_url or f"/api/media/{media_id}"
         if not user_text:
             user_text = "📷 [Photo Received]"
     elif msg_type == "document":
         media_type = "document"
         doc_data = msg.get("document", {})
         user_text = doc_data.get("caption", "").strip()
+        has_real_caption = bool(user_text)
         media_id = doc_data.get("id")
         orig_fname = doc_data.get("filename", "")
         if media_id:
             media_url, media_filename, _ = await asyncio.to_thread(
-                download_meta_media, media_id, ".pdf", creds["whatsapp_token"]
+                download_meta_media, media_id, ".pdf", creds["whatsapp_token"], orig_fname
             )
+            media_url = media_url or f"/api/media/{media_id}"
         if orig_fname:
             media_filename = orig_fname
         if not user_text:
             user_text = f"📄 [Document: {media_filename or 'File'}]"
-    elif msg_type == "audio":
-        media_type = "audio"
-        is_voice = True
-        aud_data = msg.get("audio", {})
-        media_id = aud_data.get("id")
+    elif msg_type == "video":
+        media_type = "video"
+        vid_data = msg.get("video", {})
+        user_text = vid_data.get("caption", "").strip()
+        has_real_caption = bool(user_text)
+        media_id = vid_data.get("id")
         if media_id:
             media_url, media_filename, _ = await asyncio.to_thread(
-                download_meta_media, media_id, ".ogg", creds["whatsapp_token"]
+                download_meta_media, media_id, ".mp4", creds["whatsapp_token"]
             )
-        if media_filename:
-            local_audio = os.path.join(UPLOAD_DIR, media_filename)
-            tx = await asyncio.to_thread(voice_service.transcribe_audio_with_groq, local_audio, creds["groq_api_key"])
-            if tx.get("ok") and tx.get("text"):
-                user_text = tx["text"].strip()
-            else:
-                voice_unclear_reply = (
-                    "🎤 I couldn't hear that voice message clearly (or transcription confidence was low). "
-                    "Could you please type your message or send a clearer audio note?"
-                )
-                user_text = f"🎤 [Voice Note: {media_filename}]"
+            media_url = media_url or f"/api/media/{media_id}"
+        if not user_text:
+            user_text = "🎬 [Video Received]"
+    elif msg_type == "sticker":
+        media_type = "sticker"
+        stk_data = msg.get("sticker", {})
+        media_id = stk_data.get("id")
+        if media_id:
+            media_url, media_filename, _ = await asyncio.to_thread(
+                download_meta_media, media_id, ".webp", creds["whatsapp_token"]
+            )
+            media_url = media_url or f"/api/media/{media_id}"
+        user_text = "🏷️ [Sticker Received]"
+    elif msg_type == "audio":
+        media_type = "audio"
+        voice_enabled = os.getenv("ENABLE_VOICE_TRANSCRIPTION", "false").strip().lower() in {"1", "true", "yes"}
+        if not voice_enabled:
+            is_voice = False
+            user_text = "🎤 [Voice Note — voice processing disabled]"
+            voice_disabled_reply = (
+                "Voice notes are currently disabled. Please type your message as text so we can help you right away!"
+            )
         else:
-            user_text = "🎤 [Voice Note Received]"
-            voice_unclear_reply = "🎤 Received your voice note, though I couldn't download it cleanly. Could you type your inquiry?"
+            is_voice = True
+            aud_data = msg.get("audio", {})
+            media_id = aud_data.get("id")
+            if media_id:
+                media_url, media_filename, _ = await asyncio.to_thread(
+                    download_meta_media, media_id, ".ogg", creds["whatsapp_token"]
+                )
+                media_url = media_url or f"/api/media/{media_id}"
+            if media_filename:
+                local_audio = os.path.join(UPLOAD_DIR, media_filename)
+                tx = await asyncio.to_thread(voice_service.transcribe_audio_with_groq, local_audio, creds["groq_api_key"])
+                if tx.get("ok") and tx.get("text"):
+                    user_text = tx["text"].strip()
+                else:
+                    voice_unclear_reply = (
+                        "🎤 I couldn't hear that voice message clearly (or transcription confidence was low). "
+                        "Could you please type your message or send a clearer audio note?"
+                    )
+                    user_text = f"🎤 [Voice Note: {media_filename}]"
+            else:
+                user_text = "🎤 [Voice Note Received]"
+                voice_unclear_reply = "🎤 Received your voice note, though I couldn't download it cleanly. Could you type your inquiry?"
 
     db.save_message(
         phone_number=sender_id,
@@ -600,6 +674,7 @@ async def _process_meta_webhook_job(job: dict):
         media_url=media_url,
         media_filename=media_filename,
         tenant_id=tid,
+        wamid=incoming_wamid,
     )
     if sender_name and sender_name.strip().lower() not in {"customer", "user", "unknown"}:
         db.upsert_customer_profile(
@@ -614,7 +689,6 @@ async def _process_meta_webhook_job(job: dict):
     if not bot_active:
         return
 
-    incoming_wamid = msg.get("id")
     target_phone_id = incoming_phone_id or creds["whatsapp_phone_number_id"]
     if incoming_wamid and creds["whatsapp_token"]:
         try:
@@ -624,10 +698,17 @@ async def _process_meta_webhook_job(job: dict):
 
     set_typing_state(sender_id, True, tenant_id=tid)
     try:
-        if media_type in ("image", "document"):
+        if voice_disabled_reply:
+            reply = voice_disabled_reply
+            latency_ms = 0.0
+            engine_used = "Text-Only Notice"
+        elif media_type in ("image", "document", "video", "sticker") and not has_real_caption:
+            bname = tenant.get("business_name") or "Growhaz"
+            label_map = {"image": "photo", "document": "document", "video": "video", "sticker": "sticker"}
+            file_note = f" ({media_filename})" if media_filename and media_type == "document" else ""
             reply = (
-                f"Thank you for sharing your {media_type}! 📄\n\n"
-                f"We have received your file at *{tenant.get('business_name') or 'Growhaz'}*. "
+                f"Thank you for sharing your {label_map.get(media_type, media_type)}{file_note}! 📄\n\n"
+                f"We have received your file at *{bname}*. "
                 "Our team is reviewing it and will update you shortly."
             )
             latency_ms = 0.0
@@ -637,18 +718,23 @@ async def _process_meta_webhook_job(job: dict):
             latency_ms = 0.0
             engine_used = "Voice Pipeline (Clarification)"
         else:
+            prompt_for_ai = (
+                f"[Customer attached a {media_type}: {media_filename or 'file'}] {user_text}"
+                if (has_real_caption and media_type)
+                else user_text
+            )
             try:
                 dynamic_dna.record_interaction(
                     customer_id=f"{tid}:{sender_id}",
                     action="received_message",
                     target_id="chat_interaction",
-                    attributes={"snippet": user_text[:60]},
+                    attributes={"snippet": prompt_for_ai[:60]},
                 )
             except Exception:
                 pass
             reply, latency_ms, engine_used = await asyncio.to_thread(
                 get_ai_reply,
-                user_text,
+                prompt_for_ai,
                 sender_id,
                 tenant,
                 "meta_whatsapp",
@@ -752,12 +838,32 @@ async def _handle_meta_webhook_impl(request: Request, explicit_tenant_id: str = 
                     tenant_id=tid,
                 )
 
+                # Process Meta delivery status updates (sent / delivered / read / failed)
+                for st in val.get("statuses", []) or []:
+                    st_wamid = str(st.get("id") or "").strip()
+                    st_status = str(st.get("status") or "").strip().lower()
+                    if not st_wamid or not st_status:
+                        continue
+                    err_detail = ""
+                    errs = st.get("errors") or []
+                    if errs and isinstance(errs, list):
+                        e0 = errs[0] if isinstance(errs[0], dict) else {}
+                        ecode = e0.get("code")
+                        etitle = e0.get("title") or e0.get("message") or ""
+                        edetails = (e0.get("error_data") or {}).get("details", "") if isinstance(e0.get("error_data"), dict) else ""
+                        err_detail = f"#{ecode}: {etitle}" if ecode is not None else str(etitle)
+                        if edetails and edetails not in err_detail:
+                            err_detail = f"{err_detail} ({edetails})"
+                        if str(ecode) == "131047":
+                            err_detail += " — 24h customer window expired; send an Approved Meta Template instead."
+                    db.update_message_status_by_wamid(tid, st_wamid, st_status, err_detail)
+
                 contacts = val.get("contacts", [])
                 sender_name = contacts[0].get("profile", {}).get("name", "Customer") if contacts else "Customer"
 
                 for msg in val.get("messages", []):
                     msg_type = msg.get("type")
-                    if msg_type in ["text", "image", "document", "audio"]:
+                    if msg_type in ["text", "image", "document", "video", "sticker", "audio"]:
                         sender_id = msg.get("from")
                         if not sender_id:
                             continue
@@ -1031,14 +1137,47 @@ async def get_templates(request: Request):
 async def add_template(request: Request):
     tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, True)
     data = await request.json()
+    title = (data.get("title") or "Custom Template").strip()
+    category = (data.get("category") or "General").strip()
+    content = (data.get("content") or "").strip()
+    shortcut = (data.get("shortcut") or "").strip()
+
     t_id = db.save_template(
-        title=data.get("title", "Custom Template"),
-        category=data.get("category", "General"),
-        content=data.get("content", ""),
-        shortcut=data.get("shortcut", ""),
+        title=title,
+        category=category,
+        content=content,
+        shortcut=shortcut,
         tenant_id=tenant["tenant_id"],
     )
-    return JSONResponse({"success": bool(t_id), "id": t_id})
+
+    meta_submission = None
+    if bool(data.get("submit_to_meta", False)):
+        creds = _resolve_tenant_credentials(tenant)
+        waba_id = await _resolve_or_discover_waba_id(tenant, creds)
+        if not creds.get("whatsapp_token") or not waba_id:
+            meta_submission = {
+                "ok": False,
+                "error": "Meta Access Token or WABA ID not configured. Configure in Settings first.",
+            }
+        else:
+            meta_ok, meta_res = await asyncio.to_thread(
+                create_meta_template,
+                waba_id,
+                creds["whatsapp_token"],
+                title,
+                data.get("meta_category", "UTILITY"),
+                data.get("meta_language", "en_US"),
+                content,
+                data.get("header_text", ""),
+                data.get("footer_text", ""),
+            )
+            meta_submission = {
+                "ok": meta_ok,
+                "result": meta_res if meta_ok else None,
+                "error": "" if meta_ok else str(meta_res),
+            }
+
+    return JSONResponse({"success": bool(t_id), "id": t_id, "meta_submission": meta_submission})
 
 
 @app.delete("/api/dashboard/templates")
@@ -1046,6 +1185,112 @@ async def delete_template(request: Request, id: int = Query(...)):
     tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, True)
     success = db.delete_template(id, tenant_id=tenant["tenant_id"])
     return JSONResponse({"success": success})
+
+
+@app.get("/api/dashboard/meta-templates")
+async def get_meta_templates_endpoint(request: Request):
+    """Fetch official WhatsApp templates directly from Meta Graph API for this tenant's WABA."""
+    tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, True)
+    creds = _resolve_tenant_credentials(tenant)
+    if not creds.get("whatsapp_token"):
+        return JSONResponse({
+            "success": False,
+            "waba_id": creds.get("whatsapp_waba_id", ""),
+            "templates": [],
+            "error": "Connect your Meta WhatsApp Access Token in Settings to manage official Meta templates.",
+        })
+
+    waba_id = await _resolve_or_discover_waba_id(tenant, creds)
+    if not waba_id:
+        return JSONResponse({
+            "success": False,
+            "waba_id": "",
+            "templates": [],
+            "error": "WhatsApp Business Account ID (WABA ID) could not be auto-detected. Please enter your WABA ID in Settings → Meta WhatsApp Cloud API.",
+        })
+
+    ok, result = await asyncio.to_thread(fetch_meta_templates, waba_id, creds["whatsapp_token"])
+    return JSONResponse({
+        "success": ok,
+        "waba_id": waba_id,
+        "templates": result if ok else [],
+        "error": "" if ok else str(result),
+    })
+
+
+@app.post("/api/dashboard/meta-templates")
+async def create_meta_template_endpoint(request: Request):
+    """Create and submit a new official WhatsApp template to Meta Graph API for approval."""
+    tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, True)
+    creds = _resolve_tenant_credentials(tenant)
+    data = await request.json()
+
+    name = (data.get("name") or data.get("title") or "").strip()
+    body_text = (data.get("body_text") or data.get("content") or "").strip()
+    category = (data.get("category") or "UTILITY").strip().upper()
+    language = (data.get("language") or "en_US").strip() or "en_US"
+    header_text = (data.get("header_text") or "").strip()
+    footer_text = (data.get("footer_text") or "").strip()
+    save_local = bool(data.get("save_local", True))
+
+    if not name or not body_text:
+        return JSONResponse({"success": False, "error": "Template name and body text are required."}, status_code=400)
+    if not creds.get("whatsapp_token"):
+        return JSONResponse({"success": False, "error": "Meta WhatsApp Access Token is not configured in Settings."}, status_code=400)
+
+    waba_id = await _resolve_or_discover_waba_id(tenant, creds)
+    if not waba_id:
+        return JSONResponse({
+            "success": False,
+            "error": "WhatsApp Business Account ID (WABA ID) is required. Set it in Settings → Meta WhatsApp Cloud API.",
+        }, status_code=400)
+
+    ok, result = await asyncio.to_thread(
+        create_meta_template,
+        waba_id,
+        creds["whatsapp_token"],
+        name,
+        category,
+        language,
+        body_text,
+        header_text,
+        footer_text,
+    )
+    if not ok:
+        return JSONResponse({"success": False, "error": str(result)}, status_code=400)
+
+    local_id = None
+    if save_local:
+        local_id = db.save_template(
+            title=name,
+            category=category.title(),
+            content=body_text,
+            shortcut="",
+            tenant_id=tenant["tenant_id"],
+        )
+
+    return JSONResponse({
+        "success": True,
+        "waba_id": waba_id,
+        "template": result,
+        "local_template_id": local_id,
+        "message": f"Submitted '{result.get('name')}' to Meta for approval!",
+    })
+
+
+@app.delete("/api/dashboard/meta-templates")
+async def delete_meta_template_endpoint(request: Request, name: str = Query(...)):
+    """Delete an official Meta template by name."""
+    tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, True)
+    creds = _resolve_tenant_credentials(tenant)
+    waba_id = await _resolve_or_discover_waba_id(tenant, creds)
+    if not creds.get("whatsapp_token") or not waba_id:
+        return JSONResponse({"success": False, "error": "Meta Access Token or WABA ID not configured."}, status_code=400)
+
+    ok, result = await asyncio.to_thread(delete_meta_template, waba_id, creds["whatsapp_token"], name)
+    if not ok:
+        return JSONResponse({"success": False, "error": str(result)}, status_code=400)
+    return JSONResponse({"success": True, "message": f"Deleted Meta template '{name}'."})
 
 
 @app.post("/api/dashboard/contact/bot-toggle")
@@ -1270,6 +1515,63 @@ async def send_dashboard_reply(request: Request):
     })
 
 
+@app.get("/api/media/{media_id}")
+async def proxy_meta_media(media_id: str, request: Request):
+    """Serve cached uploaded media by Meta media_id, or re-fetch from Meta Graph API if ephemeral storage reset."""
+    clean_id = str(media_id or "").strip()
+    if not re.match(r"^[a-zA-Z0-9_-]{3,80}$", clean_id):
+        raise HTTPException(status_code=400, detail="Invalid media ID")
+
+    # 1. Serve from local cache if present
+    try:
+        for fn in os.listdir(UPLOAD_DIR):
+            if fn.startswith(f"wa_{clean_id}.") or fn == f"wa_{clean_id}":
+                fpath = os.path.join(UPLOAD_DIR, fn)
+                if os.path.isfile(fpath):
+                    guessed_mime, _ = mimetypes.guess_type(fpath)
+                    return FileResponse(fpath, media_type=guessed_mime or "application/octet-stream", filename=fn)
+    except Exception:
+        pass
+
+    # 2. Re-download from Meta Graph API on cache miss (e.g., Render restart)
+    token = ""
+    try:
+        tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, False)
+        if tenant:
+            token = _resolve_tenant_credentials(tenant).get("whatsapp_token", "")
+    except Exception:
+        token = ""
+    token = token or get_env_var("WHATSAPP_TOKEN")
+    if not token:
+        raise HTTPException(status_code=404, detail="Media file unavailable and Meta token not configured")
+
+    _, fname, mime_type = await asyncio.to_thread(download_meta_media, clean_id, ".bin", token)
+    if fname:
+        fpath = os.path.join(UPLOAD_DIR, fname)
+        if os.path.isfile(fpath):
+            return FileResponse(fpath, media_type=mime_type or "application/octet-stream", filename=fname)
+
+    raise HTTPException(status_code=404, detail="Media not found or expired on Meta servers")
+
+
+@app.get("/uploads/{filename}")
+async def serve_upload_or_recover(filename: str, request: Request):
+    """Serve uploaded or received media file, transparently re-fetching wa_{media_id} from Meta if wiped by restart."""
+    if not filename or ".." in filename or "/" in filename or "\\" in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    safe_name = os.path.basename(filename)
+    fpath = os.path.join(UPLOAD_DIR, safe_name)
+    if os.path.isfile(fpath):
+        guessed_mime, _ = mimetypes.guess_type(fpath)
+        return FileResponse(fpath, media_type=guessed_mime or "application/octet-stream", filename=safe_name)
+
+    m = re.match(r"^wa_([a-zA-Z0-9_-]{3,80})(?:\.[a-z0-9]{1,8})?$", safe_name)
+    if m:
+        return await proxy_meta_media(m.group(1), request)
+
+    raise HTTPException(status_code=404, detail="File not found")
+
+
 @app.post("/api/dashboard/send-media")
 async def send_dashboard_media(
     request: Request,
@@ -1280,20 +1582,25 @@ async def send_dashboard_media(
     file: UploadFile = File(None),
     media_url: str = Form(None),
 ):
-    """Send photo or document to customer from dashboard."""
+    """Send photo, video, or document to customer from dashboard."""
     tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, True)
     tid = tenant["tenant_id"]
     creds = _resolve_tenant_credentials(tenant)
 
     phone = (phone or "").strip()
     caption = (caption or "").strip()
+    media_type = (media_type or "image").strip().lower()
+    if media_type not in ("image", "document", "video"):
+        media_type = "document"
     if not phone:
         return JSONResponse({"error": "Phone number is required"}, status_code=400)
 
-    is_demo_channel = not (send_via_meta and creds["whatsapp_token"] and creds["whatsapp_phone_number_id"])
-    bill = await asyncio.to_thread(auth_billing.charge_and_open_window, tenant, phone, tenant.get("access_token", ""), is_demo_channel)
-    if not bill.get("allowed"):
-        return JSONResponse(bill, status_code=402)
+    meta_configured = bool(creds["whatsapp_token"] and creds["whatsapp_phone_number_id"])
+    if send_via_meta and not meta_configured:
+        return JSONResponse(
+            {"error": "Meta WhatsApp Token or Phone Number ID is not configured. Configure in Settings or uncheck 'Send to WhatsApp Customer'."},
+            status_code=400,
+        )
 
     filename = ""
     saved_url = media_url or ""
@@ -1301,45 +1608,80 @@ async def send_dashboard_media(
     meta_id = None
     meta_payload = {}
     status = "sent"
+    meta_error = ""
 
     if file and file.filename:
-        filename = file.filename
-        mime_type = file.content_type or ("image/jpeg" if media_type == "image" else "application/pdf")
-        contents = await file.read()
+        filename = os.path.basename(file.filename)
+        mime_type = (file.content_type or "").strip() or (
+            "image/jpeg" if media_type == "image" else ("video/mp4" if media_type == "video" else "application/pdf")
+        )
+        if mime_type.startswith("video/"):
+            media_type = "video"
+        elif mime_type.startswith("image/") and media_type != "document":
+            media_type = "image"
 
-        clean_fname = f"{int(time.time())}_{filename.replace(' ', '_')}"
+        contents = await file.read()
+        if len(contents) > 16 * 1024 * 1024:
+            return JSONResponse({"error": "File exceeds WhatsApp 16 MB upload limit."}, status_code=400)
+
+        safe_base = re.sub(r"[^a-zA-Z0-9._-]", "_", filename)
+        clean_fname = f"{int(time.time())}_{safe_base}"
         local_path = os.path.join(UPLOAD_DIR, clean_fname)
         with open(local_path, "wb") as f:
             f.write(contents)
         saved_url = f"/uploads/{clean_fname}"
 
-        if send_via_meta and creds["whatsapp_token"] and creds["whatsapp_phone_number_id"]:
-            meta_id = upload_meta_media(contents, filename, mime_type, phone_id=creds["whatsapp_phone_number_id"], token=creds["whatsapp_token"])
+        if send_via_meta:
+            meta_id = await asyncio.to_thread(
+                upload_meta_media,
+                contents,
+                filename,
+                mime_type,
+                creds["whatsapp_phone_number_id"],
+                creds["whatsapp_token"],
+            )
+            if not meta_id and not (media_url and str(media_url).startswith("http")):
+                return JSONResponse(
+                    {"error": "Failed to upload file to Meta WhatsApp Media API. Verify file format/size and Meta Access Token."},
+                    status_code=400,
+                )
 
     if not saved_url and not meta_id:
         return JSONResponse({"error": "Please provide a file or media URL"}, status_code=400)
 
+    is_demo_channel = not (send_via_meta and meta_configured)
+    bill = await asyncio.to_thread(auth_billing.charge_and_open_window, tenant, phone, tenant.get("access_token", ""), is_demo_channel)
+    if not bill.get("allowed"):
+        return JSONResponse(bill, status_code=402)
+
     if send_via_meta:
-        success, meta_res = send_meta_whatsapp_media(
+        default_name = "video.mp4" if media_type == "video" else ("document.pdf" if media_type == "document" else "image.jpg")
+        success, meta_res = await asyncio.to_thread(
+            send_meta_whatsapp_media,
             recipient_number=phone,
             media_type=media_type,
             media_id=meta_id,
             media_link=saved_url if not meta_id and saved_url.startswith("http") else None,
             caption=caption,
-            filename=filename or ("document.pdf" if media_type == "document" else "image.jpg"),
+            filename=filename or default_name,
             phone_id=creds["whatsapp_phone_number_id"],
             token=creds["whatsapp_token"],
         )
         status = "sent" if success else "failed"
+        if not success:
+            meta_error = parse_meta_error(meta_res)
         meta_payload = {"meta_api_response": meta_res}
+    else:
+        status = "simulated"
 
-    display_msg = caption if caption else ("📷 Photo" if media_type == "image" else f"📄 Document: {filename or 'File'}")
+    fallback_label = "🎬 Video" if media_type == "video" else ("📷 Photo" if media_type == "image" else f"📄 Document: {filename or 'File'}")
+    display_msg = caption if caption else fallback_label
     msg_id = db.save_message(
         phone_number=phone,
         sender_name=tenant.get("business_name") or "Growhaz Support",
         message=display_msg,
         direction="outbound",
-        channel="manual_admin",
+        channel="manual_admin" if send_via_meta else "simulator",
         status=status,
         raw_payload=meta_payload,
         media_type=media_type,
@@ -1349,7 +1691,7 @@ async def send_dashboard_media(
     )
 
     return JSONResponse({
-        "success": True,
+        "success": status != "failed",
         "message_id": msg_id,
         "phone": phone,
         "media_type": media_type,
@@ -1357,6 +1699,7 @@ async def send_dashboard_media(
         "media_filename": filename,
         "caption": caption,
         "status": status,
+        "meta_error": meta_error,
         "billing": bill,
     })
 
@@ -1489,6 +1832,7 @@ async def get_settings(request: Request):
         "whatsapp_token_masked": _mask(own_wa),
         "whatsapp_phone_number_id": (tenant.get("whatsapp_phone_number_id") or (get_env_var("WHATSAPP_PHONE_NUMBER_ID") if is_admin else "")),
         "whatsapp_verify_token": (tenant.get("whatsapp_verify_token") or get_env_var("WHATSAPP_VERIFY_TOKEN", "")),
+        "whatsapp_waba_id": (tenant.get("whatsapp_waba_id") or (get_env_var("WHATSAPP_WABA_ID") if is_admin else "")),
         "meta_app_secret_set": bool(own_app_sec),
         "meta_app_secret_masked": _mask(own_app_sec),
         "openrouter_guard_set": bool(own_or or get_env_var("OPENROUTER_API_KEY")),
@@ -1505,7 +1849,7 @@ async def save_settings(request: Request):
     data = await request.json()
 
     updates = {}
-    for key in ("business_name", "custom_system_prompt", "deepseek_model", "groq_model", "whatsapp_phone_number_id", "whatsapp_verify_token", "billing_mode"):
+    for key in ("business_name", "custom_system_prompt", "deepseek_model", "groq_model", "whatsapp_phone_number_id", "whatsapp_verify_token", "whatsapp_waba_id", "billing_mode"):
         if key in data and data.get(key) is not None:
             updates[key] = str(data.get(key)).strip()
 
@@ -1534,6 +1878,7 @@ async def save_settings(request: Request):
             ("groq_model", "GROQ_MODEL"),
             ("whatsapp_phone_number_id", "WHATSAPP_PHONE_NUMBER_ID"),
             ("whatsapp_verify_token", "WHATSAPP_VERIFY_TOKEN"),
+            ("whatsapp_waba_id", "WHATSAPP_WABA_ID"),
             ("openrouter_guard_model", "OPENROUTER_GUARD_MODEL"),
         ]:
             val = (data.get(norm_k) or "").strip()
@@ -1608,12 +1953,140 @@ async def direct_chat(request: Request):
 
 
 # ====================================================================
-# BULK BROADCAST & LEADS CRM ENDPOINTS (TENANT SCOPED + BILLED)
+# BULK BROADCAST, CONTEXT WINDOW & LEADS CRM ENDPOINTS (TENANT SCOPED + BILLED)
 # ====================================================================
 
+@app.get("/api/dashboard/context-window")
+async def get_context_window(request: Request, phone: str = Query(...)):
+    """Check whether a contact's 24-hour Meta free customer-service window is currently active."""
+    tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, True)
+    info = await asyncio.to_thread(db.get_contact_free_window, tenant["tenant_id"], phone)
+    return JSONResponse({"success": True, **info})
+
+
+async def _deliver_and_record_bulk_recipient(
+    *,
+    tid: str,
+    tenant: dict,
+    creds: dict,
+    phone: str,
+    display_name: str,
+    sender_label: str,
+    final_msg: str,
+    send_via_meta: bool,
+    channel: str,
+    bill: dict,
+    add_as_leads: bool,
+    lead_source: str,
+    lead_notes: str = "",
+    meta_template_name: str = "",
+    meta_template_language: str = "en_US",
+    meta_template_params: list = None,
+    raw_extra: dict = None,
+    client_id=None,
+) -> tuple[dict, bool, bool]:
+    """Send a single text or official Meta template broadcast item, persist message + lead, and return (result, is_sent, outside_24h)."""
+    win = db.get_contact_free_window(tid, phone)
+    win_active = bool(win.get("free_window_active"))
+    outside_24h = bool(send_via_meta and not meta_template_name and not win_active)
+
+    status = "sent"
+    err_msg = None
+    meta_res = {}
+
+    if send_via_meta:
+        if meta_template_name:
+            success, meta_res = await asyncio.to_thread(
+                send_meta_whatsapp_template,
+                phone,
+                meta_template_name,
+                meta_template_language,
+                meta_template_params or [],
+                creds["whatsapp_phone_number_id"],
+                creds["whatsapp_token"],
+            )
+        else:
+            success, meta_res = await asyncio.to_thread(
+                send_meta_whatsapp_message,
+                phone,
+                final_msg,
+                creds["whatsapp_phone_number_id"],
+                creds["whatsapp_token"],
+            )
+        if success:
+            status = "sent"
+        else:
+            status = "failed"
+            err_msg = parse_meta_error(meta_res)
+    else:
+        status = "simulated"
+
+    is_sent = status in ("sent", "simulated")
+    payload_meta = {"broadcast": True, **(raw_extra or {}), "meta_response": meta_res}
+    if meta_template_name:
+        payload_meta["meta_template"] = meta_template_name
+
+    db.save_message(
+        phone_number=phone,
+        sender_name=sender_label,
+        message=final_msg,
+        direction="outbound",
+        channel=channel if send_via_meta else "simulator",
+        status=status,
+        raw_payload=payload_meta,
+        tenant_id=tid,
+    )
+
+    if add_as_leads:
+        db.add_or_update_lead(
+            phone_number=phone,
+            name=display_name if display_name not in ("Growhaz Support", "") else "Lead",
+            source=lead_source,
+            notes=lead_notes,
+            status="Contacted" if is_sent else "New",
+            tenant_id=tid,
+        )
+        db.record_lead_messaged(phone, status="Contacted" if is_sent else "Failed", tenant_id=tid)
+
+    res_item = {
+        "phone": phone,
+        "name": display_name,
+        "status": status,
+        "error": err_msg,
+        "resolved_message": final_msg,
+        "free_window_active": win_active,
+        "coins_charged": bill.get("charged", 0),
+        "charge_source": bill.get("source", ""),
+    }
+    if client_id is not None:
+        res_item["client_id"] = client_id
+    return res_item, is_sent, outside_24h
+
+
+def _insufficient_coins_response(est: dict):
+    msg = (
+        f"Insufficient Growhaz Coins: need {est['total_coins_required']} coins "
+        f"({est['unit_cost_coins']} coins/customer) for {est['billable_new_windows']} recipients, "
+        f"current balance: {est['wallet_balance']:.0f}. Please add coins on Growhaz Wallet first!"
+    )
+    return JSONResponse(
+        {
+            "success": False,
+            "code": "INSUFFICIENT_COINS",
+            "needed": est["total_coins_required"],
+            "balance": est["wallet_balance"],
+            "wallet_url": auth_billing.GROWHAZ_WALLET_URL,
+            "error": msg,
+            "message": msg,
+        },
+        status_code=402,
+    )
+
+
 @app.post("/api/dashboard/broadcast")
+@app.post("/api/dashboard/bulk-send")
 async def bulk_broadcast(request: Request):
-    """Send bulk WhatsApp messages (per-tenant Meta or Demo) with 24h conversation billing."""
+    """Send bulk WhatsApp text or approved Meta template messages with 24h billing and safe error halting."""
     tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, True)
     tid = tenant["tenant_id"]
     creds = _resolve_tenant_credentials(tenant)
@@ -1623,9 +2096,15 @@ async def bulk_broadcast(request: Request):
     personalized_items = data.get("personalized_messages", [])
     numbers_raw = data.get("phone_numbers", [])
     default_message = (data.get("message") or "").strip()
+    meta_tpl_name = (data.get("meta_template_name") or "").strip()
+    meta_tpl_lang = (data.get("meta_template_language") or "en_US").strip() or "en_US"
+    raw_tpl_params = data.get("meta_template_params") or []
+    if not isinstance(raw_tpl_params, list):
+        raw_tpl_params = []
+
     send_via_meta = bool(data.get("send_via_meta", True))
     add_as_leads = bool(data.get("add_as_leads", True))
-    lead_source = (data.get("lead_source") or "Bulk Broadcast").strip()
+    lead_source = (data.get("lead_source") or ("Meta Template Broadcast" if meta_tpl_name else "Bulk Broadcast")).strip()
     raw_recipient_names = data.get("recipient_names") or {}
     recipient_names = {}
     if isinstance(raw_recipient_names, dict):
@@ -1634,9 +2113,28 @@ async def bulk_broadcast(request: Request):
             if nk and str(v or "").strip():
                 recipient_names[nk] = str(v).strip()
 
-    is_demo_channel = not (send_via_meta and creds["whatsapp_token"] and creds["whatsapp_phone_number_id"])
+    meta_ready = bool(creds["whatsapp_token"] and creds["whatsapp_phone_number_id"])
+    if send_via_meta and not meta_ready:
+        return JSONResponse(
+            {
+                "success": False,
+                "error": "Meta WhatsApp Token or Phone Number ID is not configured. Connect them in Settings or uncheck 'Send via Official Meta WhatsApp Cloud API'.",
+            },
+            status_code=400,
+        )
 
-    # Case 1: Personalized AI Campaign
+    is_demo_channel = not (send_via_meta and meta_ready)
+
+    def _billing_summary_now():
+        fresh_t = db.get_tenant(tid)
+        fresh_t.update({
+            "is_admin": tenant.get("is_admin"),
+            "supabase_user_id": tenant.get("supabase_user_id"),
+            "access_token": access_token,
+        })
+        return auth_billing.get_billing_summary(fresh_t, access_token)
+
+    # Case 1: Personalized AI / Recipient Campaign
     if personalized_items and isinstance(personalized_items, list):
         pre_phones = [
             db.normalize_phone_key(it.get("phone") or it.get("contact_number") or "")
@@ -1647,33 +2145,25 @@ async def bulk_broadcast(request: Request):
         if pre_phones:
             est = await asyncio.to_thread(auth_billing.estimate_send_billing, tenant, pre_phones, access_token)
             if not est.get("can_afford", True):
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "code": "INSUFFICIENT_COINS",
-                        "needed": est["total_coins_required"],
-                        "balance": est["wallet_balance"],
-                        "wallet_url": auth_billing.GROWHAZ_WALLET_URL,
-                        "error": (
-                            f"Insufficient Growhaz Coins: need {est['total_coins_required']} coins "
-                            f"({est['unit_cost_coins']} coins/customer) for {est['billable_new_windows']} recipients, "
-                            f"current balance: {est['wallet_balance']:.0f}. Please add coins on Growhaz Wallet first!"
-                        ),
-                    },
-                    status_code=402,
-                )
+                return _insufficient_coins_response(est)
 
         results = []
         sent_count = 0
         failed_count = 0
         total_coins_charged = 0.0
+        outside_24h_warnings = 0
+        billing_halted = False
+        billing_error = ""
 
         for item in personalized_items:
             raw_phone = item.get("phone") or item.get("contact_number") or ""
             digits = db.normalize_phone_key(raw_phone) or re.sub(r"[^0-9]", "", str(raw_phone))
+            client_id = item.get("id")
 
             lead_name = (item.get("name") or item.get("business_name") or "").strip()
             item_msg = (item.get("message") or item.get("personalized_message") or default_message).strip()
+            if not item_msg and meta_tpl_name:
+                item_msg = f"[Meta Template: {meta_tpl_name}]"
             item_category = (item.get("category") or item.get("business_category") or "").strip()
             item_area = (item.get("area") or item.get("area_or_locality") or "").strip()
             item_website = (item.get("website") or item.get("Website_or_Social_Link") or "").strip()
@@ -1685,6 +2175,7 @@ async def bulk_broadcast(request: Request):
                     "name": lead_name or "Unknown",
                     "status": "failed",
                     "error": "Missing or invalid phone number (requires 10+ digits)",
+                    **({"client_id": client_id} if client_id is not None else {}),
                 })
                 continue
 
@@ -1695,20 +2186,26 @@ async def bulk_broadcast(request: Request):
                     "name": lead_name or digits,
                     "status": "failed",
                     "error": "Message content was empty for this lead",
+                    **({"client_id": client_id} if client_id is not None else {}),
                 })
                 continue
 
-            # Billing check / coin charge per 24h unique window
             bill = await asyncio.to_thread(auth_billing.charge_and_open_window, tenant, digits, access_token, is_demo_channel)
             if not bill.get("allowed"):
                 failed_count += 1
+                err_txt = bill.get("message") or "Billing limit reached"
                 results.append({
                     "phone": digits,
                     "name": lead_name or digits,
                     "status": "failed",
-                    "error": bill.get("message") or "Billing limit reached",
+                    "error": err_txt,
                     "billing_code": bill.get("code"),
+                    **({"client_id": client_id} if client_id is not None else {}),
                 })
+                if bill.get("code") in {"INSUFFICIENT_COINS", "SETUP_META_REQUIRED", "WALLET_AUTH_REQUIRED"}:
+                    billing_halted = True
+                    billing_error = err_txt
+                    break
                 continue
             total_coins_charged += float(bill.get("charged") or 0)
 
@@ -1740,93 +2237,65 @@ async def bulk_broadcast(request: Request):
                     tenant_id=tid,
                 )
             )
+            item_params = item.get("meta_template_params") if isinstance(item.get("meta_template_params"), list) else raw_tpl_params
+            resolved_params = [
+                render_template_placeholders(str(p or ""), phone=digits, explicit_name=lead_name, profile=stored_profile, tenant_id=tid)
+                for p in item_params
+            ]
             display_name = lead_name or stored_profile.get("business_name") or stored_profile.get("contact_name") or "Growhaz Support"
+            lead_notes = f"{item_category} • {item_area}".strip(" •")
 
-            status = "sent"
-            err_msg = None
-            meta_res = {}
-
-            if send_via_meta:
-                success, meta_res = await asyncio.to_thread(
-                    send_meta_whatsapp_message,
-                    digits,
-                    resolved_msg,
-                    creds["whatsapp_phone_number_id"],
-                    creds["whatsapp_token"],
-                )
-                if success:
-                    status = "sent"
-                    sent_count += 1
-                else:
-                    status = "failed"
-                    failed_count += 1
-                    err_msg = str(meta_res)
-                    try:
-                        if isinstance(meta_res, str) and meta_res.strip().startswith("{"):
-                            parsed = json.loads(meta_res)
-                            if isinstance(parsed, dict) and "error" in parsed:
-                                err_info = parsed["error"]
-                                err_msg = str(err_info.get("message") if isinstance(err_info, dict) else err_info)
-                        elif isinstance(meta_res, dict):
-                            err_info = meta_res.get("error", meta_res)
-                            err_msg = str(err_info.get("message") if isinstance(err_info, dict) else err_info)
-                    except Exception:
-                        pass
-            else:
-                status = "simulated"
-                sent_count += 1
-
-            db.save_message(
-                phone_number=digits,
-                sender_name=display_name,
-                message=resolved_msg,
-                direction="outbound",
-                channel="ai_campaign" if send_via_meta else "simulator",
-                status=status,
-                raw_payload={"campaign": True, "lead_name": display_name, "meta_response": meta_res},
-                tenant_id=tid,
+            res_item, is_sent, outside_24h = await _deliver_and_record_bulk_recipient(
+                tid=tid,
+                tenant=tenant,
+                creds=creds,
+                phone=digits,
+                display_name=display_name,
+                sender_label=display_name,
+                final_msg=resolved_msg,
+                send_via_meta=send_via_meta,
+                channel="ai_campaign",
+                bill=bill,
+                add_as_leads=add_as_leads,
+                lead_source=lead_source,
+                lead_notes=lead_notes,
+                meta_template_name=meta_tpl_name,
+                meta_template_language=meta_tpl_lang,
+                meta_template_params=resolved_params,
+                raw_extra={"campaign": True, "lead_name": display_name},
+                client_id=client_id,
             )
-
-            if add_as_leads:
-                lead_notes = f"{item_category} • {item_area}".strip(" •")
-                db.add_or_update_lead(
-                    phone_number=digits,
-                    name=display_name if display_name != "Growhaz Support" else "Lead",
-                    source=lead_source,
-                    notes=lead_notes,
-                    status="Contacted" if status in ["sent", "simulated"] else "New",
-                    tenant_id=tid,
-                )
-                db.record_lead_messaged(digits, status="Contacted" if status in ["sent", "simulated"] else "Failed", tenant_id=tid)
-
-            results.append({
-                "phone": digits,
-                "name": display_name,
-                "status": status,
-                "error": err_msg,
-                "resolved_message": resolved_msg,
-                "coins_charged": bill.get("charged", 0),
-                "charge_source": bill.get("source", ""),
-            })
+            results.append(res_item)
+            if is_sent:
+                sent_count += 1
+            else:
+                failed_count += 1
+            if outside_24h:
+                outside_24h_warnings += 1
 
             if send_via_meta and len(personalized_items) > 1:
                 await asyncio.sleep(0.2)
 
-        billing_after = await asyncio.to_thread(auth_billing.get_billing_summary, db.get_tenant(tid) | {"is_admin": tenant.get("is_admin"), "supabase_user_id": tenant.get("supabase_user_id"), "access_token": access_token}, access_token)
+        billing_after = await asyncio.to_thread(_billing_summary_now)
         return JSONResponse({
             "success": True,
-            "mode": "personalized",
+            "mode": "meta_template" if meta_tpl_name else "personalized",
             "total": len(personalized_items),
             "sent": sent_count,
             "failed": failed_count,
+            "outside_24h_warnings": outside_24h_warnings,
+            "billing_halted": billing_halted,
+            "billing_error": billing_error,
             "coins_charged": total_coins_charged,
             "billing": billing_after,
             "results": results,
         })
 
-    # Case 2: Standard Single-Message Broadcast
-    if not default_message:
+    # Case 2: Standard Single-Message / Official Meta Template Broadcast
+    if not default_message and not meta_tpl_name:
         return JSONResponse({"error": "Message content cannot be empty"}, status_code=400)
+    if not default_message and meta_tpl_name:
+        default_message = f"[Meta Template: {meta_tpl_name}]"
 
     if isinstance(numbers_raw, str):
         numbers_raw = [n.strip() for n in re.split(r"[\n,;]+", numbers_raw) if n.strip()]
@@ -1844,38 +2313,32 @@ async def bulk_broadcast(request: Request):
 
     est = await asyncio.to_thread(auth_billing.estimate_send_billing, tenant, clean_numbers, access_token)
     if not est.get("can_afford", True):
-        return JSONResponse(
-            {
-                "success": False,
-                "code": "INSUFFICIENT_COINS",
-                "needed": est["total_coins_required"],
-                "balance": est["wallet_balance"],
-                "wallet_url": auth_billing.GROWHAZ_WALLET_URL,
-                "error": (
-                    f"Insufficient Growhaz Coins: need {est['total_coins_required']} coins "
-                    f"({est['unit_cost_coins']} coins/customer) for {est['billable_new_windows']} recipients, "
-                    f"current balance: {est['wallet_balance']:.0f}. Please add coins on Growhaz Wallet first!"
-                ),
-            },
-            status_code=402,
-        )
+        return _insufficient_coins_response(est)
 
     results = []
     sent_count = 0
     failed_count = 0
     total_coins_charged = 0.0
+    outside_24h_warnings = 0
+    billing_halted = False
+    billing_error = ""
 
     for phone in clean_numbers:
         bill = await asyncio.to_thread(auth_billing.charge_and_open_window, tenant, phone, access_token, is_demo_channel)
         if not bill.get("allowed"):
             failed_count += 1
+            err_txt = bill.get("message") or "Billing limit reached"
             results.append({
                 "phone": phone,
                 "name": recipient_names.get(phone, "Lead"),
                 "status": "failed",
-                "error": bill.get("message") or "Billing limit reached",
+                "error": err_txt,
                 "billing_code": bill.get("code"),
             })
+            if bill.get("code") in {"INSUFFICIENT_COINS", "SETUP_META_REQUIRED", "WALLET_AUTH_REQUIRED"}:
+                billing_halted = True
+                billing_error = err_txt
+                break
             continue
         total_coins_charged += float(bill.get("charged") or 0)
 
@@ -1886,85 +2349,170 @@ async def bulk_broadcast(request: Request):
         final_msg = security_guard.sanitize_outbound_reply(
             render_template_placeholders(default_message, phone=phone, explicit_name=explicit_n, profile=profile, tenant_id=tid)
         )
+        resolved_params = [
+            render_template_placeholders(str(p or ""), phone=phone, explicit_name=explicit_n, profile=profile, tenant_id=tid)
+            for p in raw_tpl_params
+        ]
         display_name = _pick_real_recipient_name(explicit_n, profile, phone) or "Lead"
+        sender_label = display_name if display_name != "Lead" else (tenant.get("business_name") or "Growhaz Support")
 
-        status = "sent"
-        err_msg = None
-        meta_res = {}
-
-        if send_via_meta:
-            success, meta_res = await asyncio.to_thread(
-                send_meta_whatsapp_message,
-                phone,
-                final_msg,
-                creds["whatsapp_phone_number_id"],
-                creds["whatsapp_token"],
-            )
-            if success:
-                status = "sent"
-                sent_count += 1
-            else:
-                status = "failed"
-                failed_count += 1
-                err_msg = str(meta_res)
-                try:
-                    if isinstance(meta_res, str) and meta_res.strip().startswith("{"):
-                        parsed = json.loads(meta_res)
-                        if isinstance(parsed, dict) and "error" in parsed:
-                            err_info = parsed["error"]
-                            err_msg = str(err_info.get("message") if isinstance(err_info, dict) else err_info)
-                    elif isinstance(meta_res, dict):
-                        err_info = meta_res.get("error", meta_res)
-                        err_msg = str(err_info.get("message") if isinstance(err_info, dict) else err_info)
-                except Exception:
-                    pass
-        else:
-            status = "simulated"
-            sent_count += 1
-
-        db.save_message(
-            phone_number=phone,
-            sender_name=display_name if display_name != "Lead" else (tenant.get("business_name") or "Growhaz Support"),
-            message=final_msg,
-            direction="outbound",
-            channel="bulk_broadcast" if send_via_meta else "simulator",
-            status=status,
-            raw_payload={"broadcast": True, "meta_response": meta_res},
-            tenant_id=tid,
+        res_item, is_sent, outside_24h = await _deliver_and_record_bulk_recipient(
+            tid=tid,
+            tenant=tenant,
+            creds=creds,
+            phone=phone,
+            display_name=display_name,
+            sender_label=sender_label,
+            final_msg=final_msg,
+            send_via_meta=send_via_meta,
+            channel="bulk_broadcast",
+            bill=bill,
+            add_as_leads=add_as_leads,
+            lead_source=lead_source,
+            meta_template_name=meta_tpl_name,
+            meta_template_language=meta_tpl_lang,
+            meta_template_params=resolved_params,
         )
-
-        if add_as_leads:
-            db.add_or_update_lead(
-                phone_number=phone,
-                name=display_name,
-                source=lead_source,
-                status="Contacted" if status in ["sent", "simulated"] else "New",
-                tenant_id=tid,
-            )
-            db.record_lead_messaged(phone, status="Contacted" if status in ["sent", "simulated"] else "Failed", tenant_id=tid)
-
-        results.append({
-            "phone": phone,
-            "name": display_name,
-            "status": status,
-            "error": err_msg,
-            "resolved_message": final_msg,
-            "coins_charged": bill.get("charged", 0),
-            "charge_source": bill.get("source", ""),
-        })
+        results.append(res_item)
+        if is_sent:
+            sent_count += 1
+        else:
+            failed_count += 1
+        if outside_24h:
+            outside_24h_warnings += 1
 
         if send_via_meta and len(clean_numbers) > 1:
             await asyncio.sleep(0.2)
 
-    billing_after = await asyncio.to_thread(auth_billing.get_billing_summary, db.get_tenant(tid) | {"is_admin": tenant.get("is_admin"), "supabase_user_id": tenant.get("supabase_user_id"), "access_token": access_token}, access_token)
+    billing_after = await asyncio.to_thread(_billing_summary_now)
     return JSONResponse({
         "success": True,
-        "mode": "standard",
+        "mode": "meta_template" if meta_tpl_name else "standard",
         "total": len(clean_numbers),
         "sent": sent_count,
         "failed": failed_count,
+        "outside_24h_warnings": outside_24h_warnings,
+        "billing_halted": billing_halted,
+        "billing_error": billing_error,
         "coins_charged": total_coins_charged,
         "billing": billing_after,
+        "results": results,
+    })
+
+
+@app.post("/api/dashboard/broadcast-promo")
+async def broadcast_promo_free_windows(request: Request):
+    """Send promotional message strictly to contacts with active 24h Meta free windows."""
+    tenant = await asyncio.to_thread(auth_billing.resolve_tenant_from_request, request, True)
+    tid = tenant["tenant_id"]
+    creds = _resolve_tenant_credentials(tenant)
+    access_token = tenant.get("access_token", "")
+
+    data = await request.json()
+    promo_msg = (data.get("message") or "").strip()
+    send_via_meta = bool(data.get("send_via_meta", True))
+    raw_numbers = data.get("phone_numbers") or []
+
+    if not promo_msg:
+        return JSONResponse({"error": "Promotional message cannot be empty."}, status_code=400)
+    meta_ready = bool(creds["whatsapp_token"] and creds["whatsapp_phone_number_id"])
+    if send_via_meta and not meta_ready:
+        return JSONResponse({"error": "Meta WhatsApp credentials are not configured in Settings."}, status_code=400)
+
+    convs = db.get_conversations(tenant_id=tid)
+    active_map = {}
+    for c in convs:
+        if c.get("free_window_active") and c.get("phone_number"):
+            norm = db.normalize_phone_key(c["phone_number"]) or re.sub(r"\D", "", str(c["phone_number"]))
+            if norm:
+                active_map[norm] = c.get("sender_name") or ""
+
+    skipped_expired = 0
+    target_phones = []
+    if raw_numbers:
+        if isinstance(raw_numbers, str):
+            raw_numbers = [n.strip() for n in re.split(r"[\n,;]+", raw_numbers) if n.strip()]
+        seen = set()
+        for raw in raw_numbers:
+            norm = db.normalize_phone_key(raw) or re.sub(r"\D", "", str(raw))
+            if not norm or len(norm) < 10 or norm in seen:
+                continue
+            seen.add(norm)
+            if norm in active_map or db.get_contact_free_window(tid, norm).get("free_window_active"):
+                target_phones.append(norm)
+            else:
+                skipped_expired += 1
+    else:
+        target_phones = list(active_map.keys())
+
+    if not target_phones:
+        return JSONResponse(
+            {
+                "success": True,
+                "sent": 0,
+                "failed": 0,
+                "skipped_expired": skipped_expired,
+                "results": [],
+                "message": "No customers currently have an active 24-hour free window.",
+            }
+        )
+
+    est = await asyncio.to_thread(auth_billing.estimate_send_billing, tenant, target_phones, access_token)
+    if not est.get("can_afford", True):
+        return _insufficient_coins_response(est)
+
+    is_demo_channel = not (send_via_meta and meta_ready)
+    results = []
+    sent_count = 0
+    failed_count = 0
+    total_coins = 0.0
+
+    for phone in target_phones:
+        bill = await asyncio.to_thread(auth_billing.charge_and_open_window, tenant, phone, access_token, is_demo_channel)
+        if not bill.get("allowed"):
+            failed_count += 1
+            results.append({"phone": phone, "status": "failed", "error": bill.get("message") or "Billing limit reached"})
+            if bill.get("code") in {"INSUFFICIENT_COINS", "SETUP_META_REQUIRED", "WALLET_AUTH_REQUIRED"}:
+                break
+            continue
+        total_coins += float(bill.get("charged") or 0)
+
+        explicit_n = active_map.get(phone, "")
+        profile = db.get_customer_profile(phone, tenant_id=tid)
+        final_msg = security_guard.sanitize_outbound_reply(
+            render_template_placeholders(promo_msg, phone=phone, explicit_name=explicit_n, profile=profile, tenant_id=tid)
+        )
+        display_name = _pick_real_recipient_name(explicit_n, profile, phone) or "Customer"
+
+        res_item, is_sent, _ = await _deliver_and_record_bulk_recipient(
+            tid=tid,
+            tenant=tenant,
+            creds=creds,
+            phone=phone,
+            display_name=display_name,
+            sender_label=tenant.get("business_name") or "Growhaz Promo",
+            final_msg=final_msg,
+            send_via_meta=send_via_meta,
+            channel="free_window_promo",
+            bill=bill,
+            add_as_leads=False,
+            lead_source="Free Window Promo",
+        )
+        results.append(res_item)
+        if is_sent:
+            sent_count += 1
+        else:
+            failed_count += 1
+        if send_via_meta and len(target_phones) > 1:
+            await asyncio.sleep(0.2)
+
+    return JSONResponse({
+        "success": True,
+        "total": len(target_phones),
+        "sent": sent_count,
+        "failed": failed_count,
+        "skipped_expired": skipped_expired,
+        "coins_charged": total_coins,
         "results": results,
     })
 

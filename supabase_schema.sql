@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS public.wa_tenants (
     whatsapp_token TEXT NOT NULL DEFAULT '',
     whatsapp_phone_number_id TEXT NOT NULL DEFAULT '',
     whatsapp_verify_token TEXT NOT NULL DEFAULT '',
+    whatsapp_waba_id TEXT NOT NULL DEFAULT '',
     meta_app_secret TEXT NOT NULL DEFAULT '',
     deepseek_api_key TEXT NOT NULL DEFAULT '',
     deepseek_model TEXT NOT NULL DEFAULT 'deepseek-chat',
@@ -262,3 +263,4 @@ ALTER TABLE public.wa_conversation_state ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.wa_action_audit ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.wa_dead_letter_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.wa_dna_snapshots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.wa_tenants ADD COLUMN IF NOT EXISTS whatsapp_waba_id TEXT NOT NULL DEFAULT '';

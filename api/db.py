@@ -170,6 +170,7 @@ def init_db(force: bool = False):
                 whatsapp_token TEXT DEFAULT '',
                 whatsapp_phone_number_id TEXT DEFAULT '',
                 whatsapp_verify_token TEXT DEFAULT '',
+                whatsapp_waba_id TEXT DEFAULT '',
                 deepseek_api_key TEXT DEFAULT '',
                 deepseek_model TEXT DEFAULT 'deepseek-chat',
                 groq_api_key TEXT DEFAULT '',
@@ -181,7 +182,7 @@ def init_db(force: bool = False):
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        for tcol in ("meta_app_secret TEXT DEFAULT ''",):
+        for tcol in ("meta_app_secret TEXT DEFAULT ''", "whatsapp_waba_id TEXT DEFAULT ''"):
             try:
                 cursor.execute(f"ALTER TABLE tenants ADD COLUMN {tcol}")
             except Exception:
@@ -204,6 +205,7 @@ def init_db(force: bool = False):
                 media_type TEXT,
                 media_url TEXT,
                 media_filename TEXT,
+                wamid TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -213,6 +215,7 @@ def init_db(force: bool = False):
             "media_type TEXT",
             "media_url TEXT",
             "media_filename TEXT",
+            "wamid TEXT DEFAULT ''",
         ]:
             try:
                 cursor.execute(f"ALTER TABLE messages ADD COLUMN {col_def}")
@@ -428,6 +431,7 @@ def init_db(force: bool = False):
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_tenant_phone ON messages(tenant_id, phone_number)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_created_at ON messages(created_at)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_phone_created ON messages(tenant_id, phone_number, created_at DESC)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_messages_tenant_wamid ON messages(tenant_id, wamid)")
 
         conn.commit()
         conn.close()
@@ -515,7 +519,7 @@ def update_tenant_settings(tenant_id: str, **fields) -> dict:
     ensure_tenant(tid)
     allowed = {
         "business_name", "custom_system_prompt", "billing_mode",
-        "whatsapp_token", "whatsapp_phone_number_id", "whatsapp_verify_token", "meta_app_secret",
+        "whatsapp_token", "whatsapp_phone_number_id", "whatsapp_verify_token", "whatsapp_waba_id", "meta_app_secret",
         "deepseek_api_key", "deepseek_model", "groq_api_key", "groq_model",
         "openrouter_api_key", "openrouter_guard_model",
     }
@@ -715,6 +719,45 @@ def get_security_events(tenant_id: str = "default", limit: int = 30) -> list:
 
 # ==================== MESSAGES, CONVERSATIONS & BOOKINGS ====================
 
+
+def extract_wamid_from_payload(raw_payload) -> str:
+    """Extract Meta WhatsApp message ID (`wamid...`) from inbound/outbound payload structures."""
+    if not raw_payload:
+        return ""
+    obj = raw_payload
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s.startswith("wamid."):
+            return s
+        if s.startswith("{") or s.startswith("["):
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return ""
+        else:
+            return ""
+    if not isinstance(obj, dict):
+        return ""
+
+    top_id = str(obj.get("id") or "").strip()
+    if top_id.startswith("wamid."):
+        return top_id
+
+    msgs = obj.get("messages")
+    if isinstance(msgs, list) and msgs and isinstance(msgs[0], dict):
+        mid = str(msgs[0].get("id") or "").strip()
+        if mid:
+            return mid
+
+    for nested_key in ("meta_response", "meta_api_response"):
+        nested = obj.get(nested_key)
+        if nested:
+            found = extract_wamid_from_payload(nested)
+            if found:
+                return found
+    return ""
+
+
 def save_message(
     phone_number: str,
     message: str,
@@ -729,8 +772,9 @@ def save_message(
     media_url: str = None,
     media_filename: str = None,
     tenant_id: str = "default",
+    wamid: str = "",
 ):
-    """Save an incoming or outgoing message to SQLite + mirror persistently to Neo4j AuraDB."""
+    """Save an incoming or outgoing message to SQLite + mirror persistently to Supabase."""
     try:
         init_db()
         tid = str(tenant_id or "default").strip() or "default"
@@ -738,16 +782,20 @@ def save_message(
         cursor = conn.cursor()
 
         payload_str = json.dumps(raw_payload) if isinstance(raw_payload, (dict, list)) else (raw_payload or "")
+        resolved_wamid = (str(wamid or "").strip() or extract_wamid_from_payload(raw_payload)).strip()
 
         cursor.execute(
             """
             INSERT INTO messages (
                 tenant_id, phone_number, sender_name, message, direction, channel,
-                status, raw_payload, ai_model, latency_ms, media_type, media_url, media_filename
+                status, raw_payload, ai_model, latency_ms, media_type, media_url, media_filename, wamid
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (tid, phone_number, sender_name, message, direction, channel, status, payload_str, ai_model, latency_ms, media_type, media_url, media_filename),
+            (
+                tid, phone_number, sender_name, message, direction, channel,
+                status, payload_str, ai_model, latency_ms, media_type, media_url, media_filename, resolved_wamid,
+            ),
         )
 
         msg_id = cursor.lastrowid
@@ -767,6 +815,127 @@ def save_message(
     except Exception as e:
         print(f"[DB] Error saving message: {e}")
         return None
+
+
+def update_message_status_by_wamid(tenant_id: str, wamid: str, status: str, error_detail: str = "") -> bool:
+    """Update outbound message delivery status (sent/delivered/read/failed) from Meta webhook status updates."""
+    clean_wamid = str(wamid or "").strip()
+    new_status = str(status or "").strip().lower()
+    if not clean_wamid or not new_status:
+        return False
+
+    rank = {"simulated": 0, "received": 0, "accepted": 1, "sent": 2, "delivered": 3, "read": 4, "failed": 99}
+    try:
+        init_db()
+        tid = str(tenant_id or "default").strip() or "default"
+        conn = get_connection()
+        cur = conn.cursor()
+        row = cur.execute(
+            "SELECT * FROM messages WHERE tenant_id = ? AND wamid = ? ORDER BY id DESC LIMIT 1",
+            (tid, clean_wamid),
+        ).fetchone()
+        if not row:
+            row = cur.execute(
+                "SELECT * FROM messages WHERE tenant_id = ? AND raw_payload LIKE ? ORDER BY id DESC LIMIT 1",
+                (tid, f"%{clean_wamid}%"),
+            ).fetchone()
+        if not row:
+            conn.close()
+            return False
+
+        old_status = str(row["status"] or "").strip().lower()
+        if new_status != "failed" and not error_detail:
+            if rank.get(new_status, 0) < rank.get(old_status, 0):
+                conn.close()
+                return False
+
+        raw_str = row["raw_payload"] or ""
+        payload_str = raw_str
+        if error_detail:
+            payload_obj = {}
+            if raw_str:
+                try:
+                    parsed = json.loads(raw_str)
+                    payload_obj = parsed if isinstance(parsed, dict) else {"raw": parsed}
+                except Exception:
+                    payload_obj = {"raw": raw_str}
+            payload_obj["delivery_error"] = str(error_detail).strip()
+            payload_str = json.dumps(payload_obj)
+
+        cur.execute(
+            "UPDATE messages SET status = ?, raw_payload = ?, wamid = ? WHERE id = ? AND tenant_id = ?",
+            (new_status, payload_str, clean_wamid, row["id"], tid),
+        )
+        conn.commit()
+        updated = cur.execute("SELECT * FROM messages WHERE id = ?", (row["id"],)).fetchone()
+        conn.close()
+
+        if updated:
+            neo = _get_neo4j()
+            if neo:
+                neo.save_message_node(dict(updated))
+        return True
+    except Exception as e:
+        print(f"[DB] Status update warning: {e}")
+        return False
+
+
+def _parse_utc_timestamp(raw_ts: str):
+    raw_s = str(raw_ts or "").strip()
+    if not raw_s:
+        return None
+    if "T" in raw_s:
+        dt = datetime.fromisoformat(raw_s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    clean_ts = raw_s.split(".")[0].strip()
+    return datetime.strptime(clean_ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+
+
+def get_contact_free_window(tenant_id: str, phone_number: str) -> dict:
+    """Compute Meta 24-hour free customer-service window status from the customer's latest inbound message."""
+    tid = str(tenant_id or "default").strip() or "default"
+    clean = str(phone_number or "").replace("+", "").strip()
+    norm = normalize_phone_key(phone_number) or clean
+    result = {
+        "phone": norm or clean,
+        "free_window_active": False,
+        "remaining_seconds": 0,
+        "last_inbound_time": "",
+        "expires_at": "",
+        "requires_template": True,
+    }
+    if not clean and not norm:
+        return result
+
+    try:
+        init_db()
+        conn = get_connection()
+        row = conn.execute(
+            """
+            SELECT created_at FROM messages
+            WHERE tenant_id = ? AND direction = 'inbound'
+              AND REPLACE(phone_number, '+', '') IN (?, ?)
+            ORDER BY id DESC LIMIT 1
+            """,
+            (tid, clean, norm),
+        ).fetchone()
+        conn.close()
+        if row and row["created_at"]:
+            result["last_inbound_time"] = str(row["created_at"])
+            inbound_dt = _parse_utc_timestamp(row["created_at"])
+            if inbound_dt:
+                exp_dt = inbound_dt + timedelta(hours=24)
+                rem = int((exp_dt - datetime.now(timezone.utc)).total_seconds())
+                result["expires_at"] = exp_dt.isoformat()
+                if rem > 0:
+                    result["free_window_active"] = True
+                    result["remaining_seconds"] = rem
+                    result["requires_template"] = False
+    except Exception as e:
+        print(f"[DB] Context window warning: {e}")
+    return result
 
 
 def detect_and_record_booking(cursor, phone_number: str, customer_name: str, message: str, tenant_id: str = "default"):
@@ -904,11 +1073,15 @@ def get_conversations(tenant_id: str = "default"):
                     CASE
                         WHEN m1.media_type = 'image' THEN '📷 Photo'
                         WHEN m1.media_type = 'document' THEN '📄 ' || COALESCE(m1.media_filename, 'Document')
+                        WHEN m1.media_type = 'video' THEN '🎬 Video'
+                        WHEN m1.media_type = 'sticker' THEN '🏷️ Sticker'
+                        WHEN m1.media_type = 'audio' THEN '🎤 Voice Note'
                         ELSE 'Attachment'
                     END
                 ) as last_message,
                 m1.media_type as last_media_type,
                 m1.direction as last_direction,
+                m1.status as last_status,
                 m1.channel as last_channel,
                 m1.created_at as last_time,
                 (SELECT m_in.created_at FROM messages m_in WHERE m_in.tenant_id = ? AND REPLACE(m_in.phone_number, '+', '') = REPLACE(m1.phone_number, '+', '') AND m_in.direction = 'inbound' ORDER BY m_in.id DESC LIMIT 1) as last_inbound_time,
@@ -935,18 +1108,12 @@ def get_conversations(tenant_id: str = "default"):
             remaining_seconds = 0
             if last_inbound_str:
                 try:
-                    raw_s = str(last_inbound_str).strip()
-                    if "T" in raw_s:
-                        inbound_dt = datetime.fromisoformat(raw_s.replace("Z", "+00:00"))
-                        if inbound_dt.tzinfo is None:
-                            inbound_dt = inbound_dt.replace(tzinfo=timezone.utc)
-                    else:
-                        clean_ts = raw_s.split(".")[0].strip()
-                        inbound_dt = datetime.strptime(clean_ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    elapsed = (utc_now - inbound_dt).total_seconds()
-                    if 0 <= elapsed < 86400:
-                        free_window_active = True
-                        remaining_seconds = int(86400 - elapsed)
+                    inbound_dt = _parse_utc_timestamp(last_inbound_str)
+                    if inbound_dt:
+                        elapsed = (utc_now - inbound_dt).total_seconds()
+                        if 0 <= elapsed < 86400:
+                            free_window_active = True
+                            remaining_seconds = int(86400 - elapsed)
                 except Exception as err:
                     print(f"[DB] Error parsing inbound timestamp: {err}")
             d["free_window_active"] = free_window_active
